@@ -1,0 +1,16 @@
+# Data, clusters, node files, checkpoints and outputs (regenerate with the scripts)
+*.npz
+*.npy
+*.pt
+*.ckpt
+*.root
+*.csv
+*.png
+*.gif
+*.mp4
+logs/
+
+# Python / macOS
+__pycache__/
+*.pyc
+.DS_Store
