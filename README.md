@@ -22,12 +22,11 @@ approach taken from collider physics:
 |---|---|
 | hit files | `siren_to_npz.py` (needs icetray): Level 2 pulses of a ν_μ CC sample generated with [SIREN](https://github.com/Harvard-Neutrino/SIREN) and a through-going muon on the same line, every pulse labelled by the simulated photons on its DOM. `root_to_npz.py`: oscNext ν_e CC events with an overlaid MuonGun muon, and ν_μ CC events. `pandora/he_to_npz.py`: oscNext events in a range of visible energy, one file set per interaction class. |
 | clustering | `pandora/pf_cluster.py`: anti-kT on the pulses of every event, for one or several radii `--R` (metres) |
-| nodes | `maskformer/pf_nodes.py`: one node per cluster (20 features of geometry, time and charge; no truth, nothing fitted) and the truth particles as targets. `--labels topology`, `flavour`, `oscnext` or `source` sets what the class of a particle means; `source` is neutrino or muon. |
+| nodes | `maskformer/pf_nodes.py`: one node per cluster (20 features of geometry, time and charge; no truth, nothing fitted) and the truth particles as targets. `--labels topology`, `flavour`, `oscnext`, `source` or `source3` sets what the class of a particle means; `source` is neutrino or muon, `source3` splits the neutrino into its muon and its hadronic cascade. Where the hit file gives the share of every pulse's light per source, the targets are those shares instead of one source per pulse. `--R 0` skips the clustering: every pulse is a node. |
 | model | `maskformer/pf_maskformer.py train` and `eval`: self-attention encoder, learned particle queries, masked-attention decoder, and heads for class, mask, incidence (charge shares), energy and direction; Hungarian matching of queries to truth particles; `--init` starts from the weights of another run |
 | balanced sample | `maskformer/build_balanced.py`: the coincident events plus the same number of neutrino-only ν_μ CC events drawn to the same visible-energy spectrum, so that the number of particles in an event is not known in advance |
-| scoring | `maskformer/seg_vs_truth.py`: true source of every pulse against the particle it was given, by pulse count and by charge; purity and efficiency per event; and the limit set by the clusters themselves (every cluster given whole to its majority source) |
+| scoring | `maskformer/seg_vs_truth.py`: true light shares of every pulse against the predicted ones, by pulse count and by charge, for two or three sources; purity and efficiency per event; and the limit set by the clusters themselves (every cluster given whole to its majority source). It writes the true and the predicted shares of every test pulse to `seg_pulses.npz`. `maskformer/dom_report.py` reads that file and compares the shares per DOM. |
 | event display | `maskformer/export_display_events.py` writes a few test events with the true and the predicted label of every pulse; `coinc_siren/display_event.py` draws them: truth, truth against prediction, or an animation in time |
-| self-test | `maskformer/test_maskformer.py`: matching, padding, loss, a short training and the scoring on synthetic events |
 
 Each script documents its options, inputs and outputs in its docstring.
 
@@ -58,12 +57,10 @@ python maskformer/pf_maskformer.py train --nodes mf_nodes_R5_bal --holdout 5 --t
 python maskformer/seg_vs_truth.py --run mf_nodes_R5_bal/run_scratch --nodes mf_nodes_R5_bal --npz-dir npz_balanced --clusters clusters_balanced --R 5
 ```
 
-`python maskformer/test_maskformer.py` checks the model code without any data.
-
 ## Requirements
 
 * Python 3 with numpy, scipy, pandas and matplotlib.
-* PyTorch for `pf_maskformer.py` and its self-test; training is meant for a GPU.
+* PyTorch for `pf_maskformer.py`; training is meant for a GPU.
 * uproot for `root_to_npz.py` and `pandora/he_to_npz.py`.
 * icetray (IceCube software) for `siren_to_npz.py`.
 * pillow or ffmpeg for the animated event displays.
@@ -73,6 +70,9 @@ python maskformer/seg_vs_truth.py --run mf_nodes_R5_bal/run_scratch --nodes mf_n
 * Hit files, clusters, node files, checkpoints, result tables and figures (see `.gitignore`).
 * The event generation that produces the files `siren_to_npz.py` reads: SIREN, muon propagation, photon
   propagation, detector simulation and the Level 1 and Level 2 processing.
+* The newer hit extraction that writes the light shares per source for every pulse (`hit_frac`) and the
+  energies and directions of the muon and the hadronic cascade. `--labels source3` needs those files; with
+  the files of the `siren_to_npz.py` in this snapshot (`hit_frac_mu`) the scripts work with two sources.
 * The Slurm launchers.
 * The earlier chain that this model replaces, with track and cascade hypothesis fits in the style of the
   Pandora particle-flow algorithm. Some docstrings refer to its scripts (`antikt.py`, `pandora/pf_fit.py`,
