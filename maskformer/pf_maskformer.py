@@ -59,7 +59,7 @@ import torch.nn.functional as Fn
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.dirname(HERE)
 TOPOLOGY = ["cascade", "track"]                    # the default label set of pf_nodes.py; the classes are read from the node files
-P_MAX = 2
+P_MAX = 2                                          # default truth slots; the node files decide (inc.shape[1]: 3 for --labels source3)
 # ---------------------------------------------------------------- architecture (GLOW: 256, 6, 4, 16 heads, 150 queries)
 DIM, ENC_LAYERS, DEC_LAYERS, HEADS, N_QUERIES = 256, 6, 4, 8, 8
 N_FREQ = 8                                         # Fourier features per coordinate: wavelengths 1000 m ... 8 m
@@ -289,7 +289,7 @@ class PFMaskFormer(nn.Module):
 # ======================================================================== matching and loss
 def assign(cost, valid):
     """Hungarian matching per event: cost [B,Q,P] (query, truth particle), valid [B,P] -> query of every particle [B,P].
-    Exact and vectorised for P <= 2; scipy otherwise.  The entry of a missing particle is arbitrary."""
+    Exact and vectorised for P <= 3; scipy otherwise.  The entry of a missing particle is arbitrary."""
     B, Q, P = cost.shape
     c = torch.where(valid[:, None, :], cost.detach().float(), torch.zeros((), device=cost.device))
     if P == 1:
@@ -298,11 +298,17 @@ def assign(cost, valid):
         pair = c[:, :, 0, None] + c[:, None, :, 1] + 1e9 * torch.eye(Q, device=cost.device)[None]   # two particles, two queries
         k = pair.flatten(1).argmin(1)
         return torch.stack([k // Q, k % Q], 1)
+    if P == 3:                                                                           # three particles (source3): 8^3 triples
+        eye = torch.eye(Q, device=cost.device)
+        pen = 1e9 * (eye[:, :, None] + eye[:, None, :] + eye[None, :, :])                # any two queries equal
+        trip = c[:, :, None, None, 0] + c[:, None, :, None, 1] + c[:, None, None, :, 2] + pen[None]
+        k = trip.flatten(1).argmin(1)
+        return torch.stack([k // (Q * Q), (k // Q) % Q, k % Q], 1)
     from scipy.optimize import linear_sum_assignment
     out = torch.zeros((B, P), dtype=torch.long, device=cost.device)
     for i, (ci, vi) in enumerate(zip(c.cpu().numpy(), valid.cpu().numpy())):
         cols = np.flatnonzero(vi); r, k = linear_sum_assignment(ci[:, cols])
-        out[i, torch.as_tensor(cols[k])] = torch.as_tensor(r)
+        out[i, torch.as_tensor(cols[k], device=out.device)] = torch.as_tensor(r, device=out.device)
     return out
 
 
@@ -547,7 +553,7 @@ def set_statistics(model, tr, class_weights="none"):
     model.mu.copy_(torch.as_tensor(tr.feat.mean(0))); sd = tr.feat.std(0)
     model.sd.copy_(torch.as_tensor(np.where(sd < 1e-3, 1.0, sd)))
     node_ev = np.repeat(np.arange(tr.n), np.diff(tr.off)); res = []
-    for p in range(P_MAX):                                                               # log10 E - log10(1 + true charge on the nodes)
+    for p in range(tr.inc.shape[1]):                                                     # log10 E - log10(1 + true charge on the nodes)
         ok = tr.p_class[:, p] >= 0
         qp = np.bincount(node_ev, tr.q * tr.inc[:, p], tr.n)
         res.append(tr.p_logE[ok, p] - np.log10(1 + qp[ok]))
@@ -599,10 +605,9 @@ def train(a):
         ck = torch.load(a.init, map_location=dev); sd_new = model.state_dict()
         same = {k: v for k, v in ck["model"].items() if k in sd_new and v.shape == sd_new[k].shape and k != "cls_w"}
         missing = [k for k in sd_new if k not in same and k != "cls_w"]; model.load_state_dict(same, strict=False)
-        if cfg["classes"] != ck["cfg"]["classes"]:
-            assert len(cfg["classes"]) == len(ck["cfg"]["classes"]), "init checkpoint with another number of classes"
         cfg["init"] = dict(path=a.init, classes=ck["cfg"]["classes"], R=ck["cfg"]["R"], not_loaded=missing)
-        say_init = f"init from {a.init} (classes {ck['cfg']['classes']} -> {cfg['classes']} by index; feature and energy statistics of the checkpoint kept, class weights of this training set; not loaded: {missing or 'nothing'})"
+        how = "by index" if len(cfg["classes"]) == len(ck["cfg"]["classes"]) else "another number of classes: the class head and the first regression layer start fresh"
+        say_init = f"init from {a.init} (classes {ck['cfg']['classes']} -> {cfg['classes']} {how}; feature and energy statistics of the checkpoint kept, class weights of this training set; not loaded: {missing or 'nothing'})"
     n_par = sum(p.numel() for p in model.parameters())
     if a.init: say(say_init)
     say(f"nodes {a.nodes} (anti-kT R = {meta['R']} m): {tr.n} train / {va.n} val / {te.n} test events, device {dev}, {n_par / 1e6:.1f} M parameters")

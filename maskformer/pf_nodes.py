@@ -26,8 +26,13 @@ four event classes named by what is seen: track = numu_cc, cascade_nc, cascade_c
 The muon and the hadronic cascade of a nu_mu CC interaction cannot be told apart in these files (hit_parent is 0 for both),
 so a nu_mu CC event is one particle.  A particle is a target only if it made at least --min-pulses pulses (GLOW:
 particles that leave a deposit).
-Incidence matrix (HGPflow / GLOW): inc[i, p] = charge of node i made by particle p / charge of node i, from hit_parent.
-Noise pulses carry hit_parent 0 and are therefore counted with the neutrino particle.
+Incidence matrix (HGPflow / GLOW): inc[i, p] = charge of node i made by particle p / charge of node i.  From hit_parent
+(every pulse one particle's) in the older hits files; from the per-pulse light fractions hit_frac [P, 3] of siren_to_npz.py
+(2026-11-30) when present: a pulse then contributes its charge times the share of its light each particle made, so a cluster
+that mixes two sources gets a soft incidence (change 1).  Noise pulses carry hit_parent 0 in the oscNext files and are
+counted with the neutrino particle; in the SIREN files they belong to nobody (hit_parent 2, hit_frac NaN).
+--labels source3 (change 2, SIREN files only): three physics objects, nu_muon (the muon lepton of the interaction, E_lep_gev /
+lep_dir), nu_hadrons (its hadronic cascade, E_had_gev / had_dir) and muon (the coincident muon).
 
 Node features (F_NAMES, all O(1); no truth, no hypothesis fit):
     centroid / 500 m, centroid relative to the charge centre of the event / 200 m, log1p charge / pulses / DOMs,
@@ -35,6 +40,8 @@ Node features (F_NAMES, all O(1); no truth, no hypothesis fit):
     spatial extent / 50 m, linearity, principal axis oriented along increasing time (0 for a single DOM), apparent speed
     along it / 0.3 m/ns, largest pulse / cluster charge, cluster charge / event charge
 Events with more than --max-nodes clusters keep the hardest ones (clusters are numbered by decreasing charge).
+--R 0 (2026-11-30): no clustering at all, every pulse is its own node (numbered by decreasing charge; pulse_labels()), so the
+model predicts the light fraction of every particle in every pulse; --max-nodes then caps the pulses per event.
 
 Output  <out>/nodes_<stem>.npz
   per node    feat float32 [M, F], pos [M, 3] (centroid, m), t [M] (charge-weighted mean time, ns from the first pulse),
@@ -49,26 +56,43 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.dirname(HERE)
-P_MAX = 2                                          # truth particles per event (cascade + coincident muon)
+P_MAX = 3                                          # truth particle slots per event (was 2 until 2026-11-30; source3 needs 3)
 LABELS = {"topology": ["cascade", "track"], "flavour": ["nue_cc", "numu_cc", "nutau_cc", "nc", "muon"],
-          "oscnext": ["track", "cascade_nc", "cascade_cc_e", "cascade_cc_tau"], "source": ["neutrino", "muon"]}
+          "oscnext": ["track", "cascade_nc", "cascade_cc_e", "cascade_cc_tau"], "source": ["neutrino", "muon"],
+          "source3": ["nu_muon", "nu_hadrons", "muon"]}
 # "source": who made the light, the neutrino interaction (whatever its flavour) or the coincident muon.  Same slot order as
 # "topology" (slot 0 = neutrino, 1 = muon), so a cascade/track checkpoint applied to "source" nodes reads neutrino as its
 # cascade class and muon as its track class (the SIREN numu CC + muon sample, where the neutrino makes a track too).
 # "oscnext": the event classes of the whole oscNext sample: nu_mu CC = track (muon + hadronic cascade, one particle in these
 # files), NC = cascade_nc, nu_e CC = cascade_cc_e, nu_tau CC = cascade_cc_tau; the coincident muon of the coinc sample = track
 OSCNEXT = {"numu_cc": "track", "muon": "track", "nc": "cascade_nc", "nue_cc": "cascade_cc_e", "nutau_cc": "cascade_cc_tau"}
-# sample -> truth particles: (topology class, flavour class, hit_parent of its pulses, energy key, direction key)
+# sample -> truth particles: (topology class, flavour class, pulse share, energy key, direction key).  The pulse share is the
+# hit_parent value of its pulses (hard) or, for the SIREN files with hit_frac, the tuple of hit_frac columns it owns (soft).
 NU = ("E_vis_gev", "nu_dir")
 PARTICLES = {"coinc": [("cascade", "nue_cc", 0, *NU), ("track", "muon", 1, "E_mu_gev", "mu_dir")],
              "numucc": [("track", "numu_cc", 0, *NU)], "numu_cc": [("track", "numu_cc", 0, *NU)],
              "nue_cc": [("cascade", "nue_cc", 0, *NU)], "nutau_cc": [("cascade", "nutau_cc", 0, *NU)], "nc": [("cascade", "nc", 0, *NU)],
              "data": [("cascade", "nc", 0, *NU)],                  # real data (data_to_npz.py): dummy truth, one placeholder particle
-             "coinc_siren": [("track", "numu_cc", 0, *NU), ("track", "muon", 1, "E_mu_gev", "mu_dir")]}   # siren_to_npz.py: numu CC + same-direction muon
-# coinc_siren hit_parent: 0 = neutrino, 1 = coincident muon, 2 = noise / no MC pulse matched (belongs to no particle)
+             "coinc_siren": [("track", "numu_cc", (0, 1), *NU), ("track", "muon", (2,), "E_mu_gev", "mu_dir")],   # siren_to_npz.py: numu CC + same-direction muon
+             "numu_nugen": [("track", "numu_cc", (0, 1), *NU)],
+             "numu_tc": [("track", "numu_cc", (0,), "E_lep_gev", "lep_dir"), ("cascade", "numu_cc", (1,), "E_had_gev", "had_dir")]}   # neutrino-only numu CC as track (lepton) + cascade (hadrons), --labels topology (2026-12-01)                                                   # siren_3ns/nugen_to_npz_3ns.py: neutrino-only numu CC with hit_frac (2026-12-01)
+# coinc_siren hit_parent: 0 = neutrino, 1 = coincident muon, 2 = noise / no MC pulse matched (belongs to no particle);
+# hit_frac columns 0 nu_muon, 1 nu_hadrons, 2 coincident muon
+PARTICLES3 = {"coinc_siren": [("track", "nu_muon", (0,), "E_lep_gev", "lep_dir"), ("cascade", "nu_hadrons", (1,), "E_had_gev", "had_dir"),
+                              ("track", "muon", (2,), "E_mu_gev", "mu_dir")],
+              "numu_nugen": [("track", "nu_muon", (0,), "E_lep_gev", "lep_dir"), ("cascade", "nu_hadrons", (1,), "E_had_gev", "had_dir")]}
+SOURCE3 = {"nu_muon": "nu_muon", "nu_hadrons": "nu_hadrons", "muon": "muon"}
 F_NAMES = ["x", "y", "z", "dx", "dy", "dz", "log1p_q", "log1p_npulse", "log1p_ndom", "t_first", "t_mean", "duration",
            "extent", "linearity", "ax", "ay", "az", "speed", "qmax_frac", "q_frac"]
 N_DOM = 5160
+
+
+def pulse_labels(d, n_events=None):
+    """R = 0: the node label of every pulse = its rank in charge within the event (0 = the hardest pulse)"""
+    off = d["offsets"]; N = len(off) - 1 if n_events is None else n_events; P = int(off[N]); q = d["hits"][:P, 4]
+    ev = np.repeat(np.arange(N), np.diff(off[:N + 1])); lab = np.empty(P, np.int64)
+    order = np.lexsort((-q, ev)); lab[order] = np.arange(P) - np.repeat(off[:N], np.diff(off[:N + 1]))
+    return lab
 
 
 def build_nodes(d, labels, min_pulses=1, max_nodes=256, limit=0, scheme="topology"):
@@ -117,19 +141,29 @@ def build_nodes(d, labels, min_pulses=1, max_nodes=256, limit=0, scheme="topolog
     assert feat.shape[1] == len(F_NAMES)
     # ---- truth particles and the incidence matrix
     sample = str(d["sample"])
-    if sample not in PARTICLES:
-        raise SystemExit(f"unknown sample {sample!r}: add its truth particles to PARTICLES")
+    table = PARTICLES3 if scheme == "source3" else PARTICLES
+    if sample not in table:
+        raise SystemExit(f"unknown sample {sample!r} for --labels {scheme}: add its truth particles to {'PARTICLES3' if scheme == 'source3' else 'PARTICLES'}")
+    frac = np.nan_to_num(d["hit_frac"][:P].astype(np.float64)) if "hit_frac" in d.files else None   # soft per-pulse truth (SIREN, 2026-11-30)
     p_class = np.full((N, P_MAX), -1, np.int8); p_logE = np.full((N, P_MAX), np.nan); p_dir = np.full((N, P_MAX, 3), np.nan)
     p_q = np.zeros((N, P_MAX)); p_np = np.zeros((N, P_MAX), np.int32); inc = np.zeros((M, P_MAX), np.float32)
-    for slot, (topology, flavour, parent, ekey, dkey) in enumerate(PARTICLES[sample]):
+    for slot, (topology, flavour, parent, ekey, dkey) in enumerate(table[sample]):
         cls = classes.index(topology if scheme == "topology" else flavour if scheme == "flavour"
-                            else ("muon" if flavour == "muon" else "neutrino") if scheme == "source" else OSCNEXT[flavour])
-        mine = par == parent
+                            else ("muon" if flavour == "muon" else "neutrino") if scheme == "source" else SOURCE3[flavour] if scheme == "source3"
+                            else OSCNEXT[flavour])
+        if isinstance(parent, tuple):                                  # SIREN: hit_frac columns (soft) or, in older files, hit_parent 0 / 1
+            if frac is not None: w = frac[:, list(parent)].sum(1)
+            else: w = (par == (1 if parent == (2,) else 0)).astype(np.float64)
+            if scheme == "source3" and frac is None: raise SystemExit("--labels source3 needs hit_frac in the hits file (rerun siren_to_npz.py)")
+        else:
+            w = (par == parent).astype(np.float64)
+        mine = w > 0.5                                                 # majority pulses: a target needs min_pulses of them
         npul = np.bincount(ev[mine], minlength=N); ok = npul >= min_pulses
+        E = d[ekey][:N].astype(np.float64); ok &= np.isfinite(E) & (E > 0)
         u = d[dkey][:N].astype(np.float64); u = u / np.linalg.norm(u, axis=1, keepdims=True)
-        p_class[ok, slot] = cls; p_logE[ok, slot] = np.log10(d[ekey][:N][ok]); p_dir[ok, slot] = u[ok]
-        p_q[:, slot] = np.bincount(ev[mine], q[mine], N); p_np[:, slot] = npul
-        inc[:, slot] = np.where(ok[node_ev], np.bincount(g[mine], q[mine], M) / qn, 0.0)
+        p_class[ok, slot] = cls; p_logE[ok, slot] = np.log10(E[ok]); p_dir[ok, slot] = u[ok]
+        p_q[:, slot] = np.bincount(ev, q * w, N); p_np[:, slot] = npul
+        inc[:, slot] = np.where(ok[node_ev], np.bincount(g, q * w, M) / qn, 0.0)
     # ---- events with too many clusters keep the hardest ones (label = rank in charge)
     rank = np.arange(M) - coff[node_ev]; keep = rank < max_nodes
     n_drop = ncl - np.minimum(ncl, max_nodes)
@@ -148,7 +182,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--npz", required=True, nargs="+", help="hits files of step 0 (root_to_npz.py / he_to_npz.py); globs allowed")
     ap.add_argument("--clusters", default=os.path.join(BASE, "clusters"), help="step-1 output (anti-kT labels)")
-    ap.add_argument("--R", type=int, default=20, help="anti-kT radius of the nodes (m): <clusters>/<stem>_R<R>.npz")
+    ap.add_argument("--R", type=int, default=20, help="anti-kT radius of the nodes (m): <clusters>/<stem>_R<R>.npz; 0 = every pulse a node")
     ap.add_argument("--labels", choices=sorted(LABELS), default="topology", help="classes of the truth particles (see above)")
     ap.add_argument("--out", default=None, help="default <BASE>/mf_nodes_R<R> (topology) or <BASE>/mf_nodes_R<R>_flavour")
     ap.add_argument("--min-pulses", type=int, default=1, help="a truth particle needs this many pulses to be a target")
@@ -167,8 +201,8 @@ def main():
             print(f"{stem}: exists, skipped (--overwrite to redo)", flush=True); continue
         t0 = time.time()
         d = np.load(p, allow_pickle=False)
-        cl = np.load(os.path.join(a.clusters, f"{stem}_R{a.R}.npz"))
-        z = build_nodes(d, cl["labels"], a.min_pulses, a.max_nodes, a.limit, a.labels)
+        labels = pulse_labels(d) if a.R == 0 else np.load(os.path.join(a.clusters, f"{stem}_R{a.R}.npz"))["labels"]
+        z = build_nodes(d, labels, a.min_pulses, a.max_nodes, a.limit, a.labels)
         np.savez_compressed(dst, R=a.R, min_pulses=a.min_pulses, labels=a.labels, **z)
         n = np.diff(z["offsets"]); ok = z["p_class"] >= 0
         mixed = np.mean((z["inc"].max(1) < 0.9) & (z["inc"].sum(1) > 0))
