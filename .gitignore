@@ -14,3 +14,14 @@ logs/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Kept local, not published: result reports, READMEs that hold result logs, input file lists (lab storage paths), code archives
+study1_numu180/report_*.md
+study2_what/s3_report.md
+study2_what/export_s3_summary.md
+maskformer/README.md
+common/recotruth/README.md
+study1_numu180/files_numu.txt
+study2_what/lists/
+study2_what/lists_l2/
+*.tgz

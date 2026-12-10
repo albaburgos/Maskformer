@@ -59,7 +59,10 @@ BASE = os.path.dirname(HERE)
 P_MAX = 3                                          # truth particle slots per event (was 2 until 2026-11-30; source3 needs 3)
 LABELS = {"topology": ["cascade", "track"], "flavour": ["nue_cc", "numu_cc", "nutau_cc", "nc", "muon"],
           "oscnext": ["track", "cascade_nc", "cascade_cc_e", "cascade_cc_tau"], "source": ["neutrino", "muon"],
-          "source3": ["nu_muon", "nu_hadrons", "muon"]}
+          "source3": ["nu_muon", "nu_hadrons", "muon"],
+          "lephad": ["lepton", "hadrons"],                  # charged lepton (e / mu / tau + descendants) vs hadronic cascade, any flavour; NC = hadrons only (antikt_flavor_physics, 2026-12-01)
+          "veto3": ["cascade", "starting_track", "entering_track"],   # WhaT starting-track veto (../../WhaT/match_what.py, 2026-12-08)
+          "nuvsmu": ["neutrino", "muon"]}   # WhaT: lepton + hadrons = one neutrino object vs the through-going (cosmic / MuonGun) muon (2026-12-09)
 # "source": who made the light, the neutrino interaction (whatever its flavour) or the coincident muon.  Same slot order as
 # "topology" (slot 0 = neutrino, 1 = muon), so a cascade/track checkpoint applied to "source" nodes reads neutrino as its
 # cascade class and muon as its track class (the SIREN numu CC + muon sample, where the neutrino makes a track too).
@@ -75,12 +78,26 @@ PARTICLES = {"coinc": [("cascade", "nue_cc", 0, *NU), ("track", "muon", 1, "E_mu
              "data": [("cascade", "nc", 0, *NU)],                  # real data (data_to_npz.py): dummy truth, one placeholder particle
              "coinc_siren": [("track", "numu_cc", (0, 1), *NU), ("track", "muon", (2,), "E_mu_gev", "mu_dir")],   # siren_to_npz.py: numu CC + same-direction muon
              "numu_nugen": [("track", "numu_cc", (0, 1), *NU)],
-             "numu_tc": [("track", "numu_cc", (0,), "E_lep_gev", "lep_dir"), ("cascade", "numu_cc", (1,), "E_had_gev", "had_dir")]}   # neutrino-only numu CC as track (lepton) + cascade (hadrons), --labels topology (2026-12-01)                                                   # siren_3ns/nugen_to_npz_3ns.py: neutrino-only numu CC with hit_frac (2026-12-01)
+             "numu_tc": [("track", "numu_cc", (0,), "E_lep_gev", "lep_dir"), ("cascade", "numu_cc", (1,), "E_had_gev", "had_dir")],
+             # antikt_flavor_physics/flavor_to_npz_3ns.py: hit_frac column 0 = charged lepton, 1 = hadrons; --labels lephad (class = lepton for column (0,), hadrons for (1,))
+             "nue_lh": [("cascade", "nue_cc", (0,), "E_lep_gev", "lep_dir"), ("cascade", "nue_cc", (1,), "E_had_gev", "had_dir")],
+             "numu_lh": [("track", "numu_cc", (0,), "E_lep_gev", "lep_dir"), ("cascade", "numu_cc", (1,), "E_had_gev", "had_dir")],
+             "nutau_lh": [("cascade", "nutau_cc", (0,), "E_lep_gev", "lep_dir"), ("cascade", "nutau_cc", (1,), "E_had_gev", "had_dir")],
+             "nc_lh": [("cascade", "nc", (1,), "E_had_gev", "had_dir")]}   # neutrino-only numu CC as track (lepton) + cascade (hadrons), --labels topology (2026-12-01)                                                   # siren_3ns/nugen_to_npz_3ns.py: neutrino-only numu CC with hit_frac (2026-12-01)
 # coinc_siren hit_parent: 0 = neutrino, 1 = coincident muon, 2 = noise / no MC pulse matched (belongs to no particle);
 # hit_frac columns 0 nu_muon, 1 nu_hadrons, 2 coincident muon
 PARTICLES3 = {"coinc_siren": [("track", "nu_muon", (0,), "E_lep_gev", "lep_dir"), ("cascade", "nu_hadrons", (1,), "E_had_gev", "had_dir"),
                               ("track", "muon", (2,), "E_mu_gev", "mu_dir")],
               "numu_nugen": [("track", "nu_muon", (0,), "E_lep_gev", "lep_dir"), ("cascade", "nu_hadrons", (1,), "E_had_gev", "had_dir")]}
+# WhaT (../../WhaT/match_what.py): hit_frac columns 0 lepton, 1 hadrons, 2 other (cosmic overlay / MuonGun muon); sample = Alex's truth morphology
+PARTICLES_VETO = {"veto_start": [("starting_track", "-", (0,), "E_lep_gev", "lep_dir"), ("cascade", "-", (1,), "E_had_gev", "had_dir"),
+                                 ("entering_track", "-", (2,), "E_oth_gev", "oth_dir")],
+                  "veto_enter": [("entering_track", "-", (0,), "E_lep_gev", "lep_dir"), ("cascade", "-", (1,), "E_had_gev", "had_dir"),
+                                 ("entering_track", "-", (2,), "E_oth_gev", "oth_dir")],
+                  "veto_casc": [("cascade", "-", (1,), "E_had_gev", "had_dir"), ("entering_track", "-", (2,), "E_oth_gev", "oth_dir")],
+                  "veto_mgun": [("entering_track", "-", (2,), "E_oth_gev", "oth_dir")]}
+_NUVSMU = [("neutrino", "-", (0, 1), "E_nu_gev", "nu_dir"), ("muon", "-", (2,), "E_oth_gev", "oth_dir")]   # hit_frac lepton + hadrons | other
+PARTICLES_NUVSMU = {s: _NUVSMU for s in ("veto_start", "veto_enter", "veto_casc", "li_bal")}   # MuonGun (veto_enter): no neutrino -> muon slot only; li_bal = WhaT build_li_bal.py
 SOURCE3 = {"nu_muon": "nu_muon", "nu_hadrons": "nu_hadrons", "muon": "muon"}
 F_NAMES = ["x", "y", "z", "dx", "dy", "dz", "log1p_q", "log1p_npulse", "log1p_ndom", "t_first", "t_mean", "duration",
            "extent", "linearity", "ax", "ay", "az", "speed", "qmax_frac", "q_frac"]
@@ -141,15 +158,16 @@ def build_nodes(d, labels, min_pulses=1, max_nodes=256, limit=0, scheme="topolog
     assert feat.shape[1] == len(F_NAMES)
     # ---- truth particles and the incidence matrix
     sample = str(d["sample"])
-    table = PARTICLES3 if scheme == "source3" else PARTICLES
+    table = PARTICLES3 if scheme == "source3" else PARTICLES_VETO if scheme == "veto3" else PARTICLES_NUVSMU if scheme == "nuvsmu" else PARTICLES
     if sample not in table:
         raise SystemExit(f"unknown sample {sample!r} for --labels {scheme}: add its truth particles to {'PARTICLES3' if scheme == 'source3' else 'PARTICLES'}")
     frac = np.nan_to_num(d["hit_frac"][:P].astype(np.float64)) if "hit_frac" in d.files else None   # soft per-pulse truth (SIREN, 2026-11-30)
     p_class = np.full((N, P_MAX), -1, np.int8); p_logE = np.full((N, P_MAX), np.nan); p_dir = np.full((N, P_MAX, 3), np.nan)
     p_q = np.zeros((N, P_MAX)); p_np = np.zeros((N, P_MAX), np.int32); inc = np.zeros((M, P_MAX), np.float32)
     for slot, (topology, flavour, parent, ekey, dkey) in enumerate(table[sample]):
-        cls = classes.index(topology if scheme == "topology" else flavour if scheme == "flavour"
+        cls = classes.index(topology if scheme in ("topology", "veto3", "nuvsmu") else flavour if scheme == "flavour"
                             else ("muon" if flavour == "muon" else "neutrino") if scheme == "source" else SOURCE3[flavour] if scheme == "source3"
+                            else ("lepton" if parent == (0,) else "hadrons") if scheme == "lephad"
                             else OSCNEXT[flavour])
         if isinstance(parent, tuple):                                  # SIREN: hit_frac columns (soft) or, in older files, hit_parent 0 / 1
             if frac is not None: w = frac[:, list(parent)].sum(1)

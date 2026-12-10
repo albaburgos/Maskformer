@@ -28,7 +28,7 @@ def main():
     mu = K - 1                                                                        # the coincident muon is the last source (2 or 3 classes)
     off = z["offsets"]; N = len(off) - 1; T = z["truth_frac"].astype(float); P = z["pred_frac"].astype(float); q = z["q"].astype(float); dom = z["dom"].astype(int)
     phys = np.isfinite(T[:, 0]); Tz = np.nan_to_num(T)
-    doms_xyz = np.load(os.path.join(BASE, "npz_hits", "doms_xyz.npy"))
+    doms_xyz = np.load(os.path.join(BASE, "common", "doms_xyz.npy"))
     rows = []
     for i in range(N):
         sl = slice(off[i], off[i + 1]); d = dom[sl]; ok = phys[sl]; qq = q[sl]
@@ -44,8 +44,12 @@ def main():
     # distance of the DOM to the coincident muon track (truth of the hits file)
     hits = {}; dist = np.full(len(D), np.nan)
     for (p, e), g in D.groupby(["part", "event"]):
-        if p not in hits: hits[p] = np.load(os.path.join(a.npz_dir, f"coinc_siren_part_{p}.npz"), allow_pickle=False)
-        h = hits[p]; u = h["mu_dir"][e]; x0 = h["mu_x0"][e]; r = g[["x", "y", "z"]].to_numpy() - x0
+        if p not in hits:
+            f = os.path.join(a.npz_dir, f"coinc_siren_part_{p}.npz")                   # SIREN only; WhaT files have no point on the muon track
+            hits[p] = np.load(f, allow_pickle=False) if os.path.exists(f) else None
+        h = hits[p]
+        if h is None or "mu_x0" not in h.files: continue                              # distance stays NaN (2026-12-09)
+        u = h["mu_dir"][e]; x0 = h["mu_x0"][e]; r = g[["x", "y", "z"]].to_numpy() - x0
         dist[g.index] = np.linalg.norm(r - np.outer(r @ u, u), axis=1)
     D["d_track_m"] = dist
     D.to_csv(os.path.join(a.run, "dom_shares.csv"), index=False, float_format="%.4f")

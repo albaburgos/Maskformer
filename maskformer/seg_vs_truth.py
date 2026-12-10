@@ -40,6 +40,7 @@ def truth_fractions(d, sl, K, tc=False):
     tc: the two classes are cascade (hit_frac column 1, hadrons) and track (column 0, the muon lepton) of a neutrino-only file"""
     if "hit_frac" in d.files:
         f = d["hit_frac"][sl].astype(np.float64)
+        if tc == "lephad": return f[:, :2]                       # lepton (column 0) / hadrons (column 1) of antikt_flavor_physics files
         if tc: return np.column_stack([f[:, 1], f[:, 0]])
         return f if K == 3 else np.column_stack([f[:, 0] + f[:, 1], f[:, 2]])
     if K == 3:
@@ -47,6 +48,16 @@ def truth_fractions(d, sl, K, tc=False):
     fm = d["hit_frac_mu"][sl].astype(np.float64); par = d["hit_parent"][sl]
     fm = np.where(par == 2, np.nan, fm)
     return np.column_stack([1 - fm, fm])
+
+
+def true_muon(d, sl, q):
+    """true_mu = any pulse whose light is mostly the (coincident) muon's: hit_frac last column > 0.5 when present (WhaT: 'other';
+    SIREN: the coincident muon, = hit_parent 1 there), else hit_parent == 1 (older files); true_mu_share = the muon's share of the
+    charge of the pulses with MC light (NaN without hit_frac)"""
+    if "hit_frac" in d.files:
+        f = d["hit_frac"][sl].astype(np.float64); phys = np.isfinite(f[:, -1]); qp = q[phys].sum()
+        return dict(true_mu=int(np.any(f[phys, -1] > 0.5)), true_mu_share=float((q[phys] * f[phys, -1]).sum() / qp) if qp > 0 else np.nan)
+    return dict(true_mu=int(np.any(d["hit_parent"][sl] == 1)), true_mu_share=np.nan)
 
 
 def main():
@@ -59,7 +70,7 @@ def main():
     inc, cls, off, parts, events = z["inc"], z["cls"], z["offsets"], z["part"], z["event"]; classes = [str(c) for c in z["classes"]]
     K = len(classes); N = len(off) - 1
     if K not in (2, 3): raise SystemExit(f"model classes {classes}: expected 2 or 3")
-    tc = classes == ["cascade", "track"]; names = classes if tc else THREE if K == 3 else TWO; NONE = K                                              # pred K = none, truth row K = noise
+    tc = "lephad" if classes == ["lepton", "hadrons"] else classes == ["cascade", "track"]; names = classes if tc else THREE if K == 3 else TWO; NONE = K                                              # pred K = none, truth row K = noise
     samples = z["sample"] if "sample" in z.files else np.full(N, "coinc_siren")
     hits_cache, cl_cache = {}, {}
     rows = []; mult = []
@@ -86,7 +97,7 @@ def main():
             Pn = np.column_stack([In[:, kind[live] == c].sum(1) for c in range(K)]); Pp[ok] = Pn[node[ok]]
         mult.append(dict(sample=sample, part=p, event=e, n_pulses=len(q), n_live=len(live), **{f"n_pred_{c}": int(np.sum(kind == k)) for k, c in enumerate(classes)},
                          q_in_mu_seg=float(q[pred == K - 1].sum() / q.sum()), E_vis_gev=float(d["E_vis_gev"][e]),
-                         true_mu=int(np.any(d["hit_parent"][sl] == 1))))                   # hit_parent 1 = coincident muon light (0 / 2 only in neutrino-only files)
+                         **true_muon(d, sl, q)))                                          # muon / coincident light: majority pulses + charge share (2026-12-09)
         if "hit_frac" not in d.files and "hit_frac_mu" not in d.files: continue           # the pulse-level scores need the per-pulse truth (2026-12-01: any sample with it)
         F = truth_fractions(d, sl, K, tc); phys = np.isfinite(F[:, 0]); Fz = np.nan_to_num(F)       # Fz: noise rows 0
         tq = q[:, None] * Fz                                                              # [n, K] charge of every pulse per source
@@ -147,7 +158,8 @@ def main():
             r[f"q_{nm}"] = qs; r[f"purity_{nm}"] = pur; r[f"eff_{nm}"] = eff
             r[f"identified_{nm}"] = int(qs > 0 and pur > 0.5 and eff > 0.5) if qs > 0 else np.nan; n_id += int(r[f"identified_{nm}"] == 1)
         r["n_sources"] = int(np.sum(tq.sum(0) > 0)); r["all_identified"] = int(n_id == r["n_sources"])
-        r.update(E_nu_gev=float(d["E_nu_gev"][e]), E_mu_gev=float(d["E_mu_gev"][e]), E_mu0_gev=float(d["E_mu0_gev"][e]) if "E_mu0_gev" in d.files else np.nan,
+        r.update(E_nu_gev=float(d["E_nu_gev"][e]), E_mu_gev=float(d["E_mu_gev"][e] if "E_mu_gev" in d.files else d["E_oth_gev"][e] if "E_oth_gev" in d.files else np.nan),   # WhaT: E_oth_gev (2026-12-09)
+                 E_mu0_gev=float(d["E_mu0_gev"][e]) if "E_mu0_gev" in d.files else np.nan,
                  E_lep_gev=float(d["E_lep_gev"][e]) if "E_lep_gev" in d.files else np.nan, E_had_gev=float(d["E_had_gev"][e]) if "E_had_gev" in d.files else np.nan,
                  n_splits=int(d["n_splits"][e]) if "n_splits" in d.files else 1)
         rows.append(r)

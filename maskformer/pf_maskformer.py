@@ -69,11 +69,37 @@ W_CLS, W_BCE, W_DICE, W_INC, W_REG = 2.0, 5.0, 1.0, 1.0, 10.0
 NULL_WEIGHT = 0.5                                  # weight of the "no particle" class in the cross-entropy
 MASK_MIN, MASK_THR = 0.01, 0.1                     # mask target: true incidence above; attention mask: sigmoid above
 INC_BY_CHARGE = False                              # incidence loss: every node counts the same (GLOW) or by its charge
+HARD = False                                       # --hard: mask target = majority owner of the node; incidence = softmax of the mask logits
 # ---------------------------------------------------------------- training
 LR, LR_END, WARMUP, WEIGHT_DECAY, CLIP, BATCH, EPOCHS, PATIENCE = 2e-4, 2e-6, 0.05, 0.05, 1.0, 256, 100, 10
 TEST_PARTS, VAL_PARTS = ["0000", "0001", "0002", "0003"], ["0004"]
 NB = [5, 38, 68, 136, 10 ** 6]                     # pulse-count bins of the earlier reports
 NODE_KEYS = ("feat", "pos", "t", "q", "inc")
+CTX = False                                        # --ctx-feats: per-node event-relative features appended at loading
+SEP_WEIGHT = 1.0                                   # --sep-weight: loss weight of events whose lepton light reaches beyond the hadrons'
+C_ICE = 0.2198                                     # m / ns
+CTX_NAMES = ["ctx_d_first", "ctx_tres_first", "ctx_t_rel_first", "ctx_d_cen", "ctx_tres_cen", "ctx_q_share"]
+
+
+def ctx_and_sep(c):
+    """per chunk: event-relative node features (distance / time residual to the earliest node and to the charge centroid, time since
+    the earliest node, charge share; the quantities the node probe found informative) and the truth flag sep per event = the lepton
+    light (incidence column 0) reaches > 1.5 x farther from the earliest node than the hadron light (column 1), 90 % charge quantiles.
+    sep only enters the loss weights (--sep-weight) and the scoring, never the model input."""
+    off = np.concatenate([[0], np.cumsum(c["n_nodes"])]); ctx = np.zeros((len(c["t"]), len(CTX_NAMES)), np.float32)
+    sep = np.zeros(len(off) - 1, np.float32)
+
+    def reach(d, w):
+        if w.sum() <= 0: return np.nan
+        o = np.argsort(d); cw = np.cumsum(w[o]); return d[o][min(np.searchsorted(cw, 0.9 * cw[-1]), len(d) - 1)]
+    for e in range(len(off) - 1):
+        sl = slice(off[e], off[e + 1]); P = c["pos"][sl].astype(np.float64); t = c["t"][sl].astype(np.float64); q = c["q"][sl].astype(np.float64)
+        i0 = int(np.argmin(t)); d0 = np.linalg.norm(P - P[i0], axis=1); w = q / q.sum()
+        cen = (w[:, None] * P).sum(0); tc = (w * t).sum(); dc = np.linalg.norm(P - cen, axis=1)
+        ctx[sl] = np.column_stack([d0 / 100, ((t - t[i0]) - d0 / C_ICE) / 100, (t - t[i0]) / 1000, dc / 100, ((t - tc) - dc / C_ICE) / 100, w])
+        inc = c["inc"][sl]; rl, rh = reach(d0, q * inc[:, 0]), reach(d0, q * inc[:, 1])
+        sep[e] = float(np.isfinite(rl) and np.isfinite(rh) and rl > 1.5 * max(rh, 1.0))
+    return ctx, sep
 EVENT_KEYS = ("p_class", "p_logE", "p_dir", "p_q", "p_npulse", "event", "truth_class", "E_vis_gev", "E_mu_gev", "n_hits", "qtot")
 OBJECT_COLUMNS = ("pred", "p_null", "q_pred", "purity_soft", "eff_soft", "purity_hard", "eff_hard", "logE_pred", "E_pred_gev", "dir_x", "dir_y",
                   "dir_z", "dlogE", "angle_deg", "angle_other_deg", "true_opening_deg")
@@ -85,7 +111,7 @@ class Events:
 
     def __init__(self, chunks):
         cat = lambda k: np.concatenate([c[k] for c in chunks])
-        for k in NODE_KEYS + EVENT_KEYS + ("sample", "part"):
+        for k in NODE_KEYS + EVENT_KEYS + ("sample", "part", "sep"):
             setattr(self, k, cat(k))
         self.off = np.concatenate([[0], np.cumsum(np.concatenate([c["n_nodes"] for c in chunks]))]).astype(np.int64)
         self.n = len(self.off) - 1
@@ -106,11 +132,12 @@ class Events:
             return torch.as_tensor(out, device=dev)
 
         valid = np.zeros((B, L), bool); valid[row, col] = True
+        ew = 1.0 + (SEP_WEIGHT - 1.0) * self.sep[idx]; ew = ew / ew.mean()
         pc = self.p_class[idx]
         t = lambda a, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=dev)
         return dict(feat=pad(self.feat), pos=pad(self.pos), t=pad(self.t), q=pad(self.q), inc=pad(self.inc).transpose(1, 2),
                     pad=torch.as_tensor(~valid, device=dev), p_valid=t(pc >= 0, torch.bool), p_class=t(np.maximum(pc, 0), torch.long),
-                    p_logE=t(np.nan_to_num(self.p_logE[idx])), p_dir=t(np.nan_to_num(self.p_dir[idx])))
+                    p_logE=t(np.nan_to_num(self.p_logE[idx])), p_dir=t(np.nan_to_num(self.p_dir[idx])), ew=t(ew))
 
 
 def load_split(dirs, a, test_only=False):
@@ -121,7 +148,7 @@ def load_split(dirs, a, test_only=False):
     sets = {"train": [], "val": [], "test": []}; meta = {}
     for f in files:
         m = re.search(r"_part_(\d{4})", os.path.basename(f)); part = m.group(1) if m else "0000"
-        split = None if a.holdout else ("test" if part in a.test_parts else "val" if part in a.val_parts else "train")
+        split = None if (a.holdout or a.val_frac) else ("test" if part in a.test_parts else "val" if part in a.val_parts else "train")
         if test_only and split not in (None, "test"):
             continue
         z = np.load(f, allow_pickle=False); off = z["offsets"]; N = len(off) - 1; cnt = np.diff(off)
@@ -130,14 +157,24 @@ def load_split(dirs, a, test_only=False):
         assert meta["feature_names"] == [str(s) for s in z["feature_names"]] and meta["classes"] == [str(s) for s in z["classes"]], \
             f"{f}: other features or classes than the first file (nodes made with another --labels?)"
         ev = np.arange(N)
-        where = {split: np.ones(N, bool)} if split else {"test": ev % a.holdout == 0, "val": ev % a.holdout == 1, "train": ev % a.holdout > 1}
+        if split:
+            where = {split: np.ones(N, bool)}
+        elif a.val_frac:                                                  # last val_frac of every part: validation = test events
+            cut = int(round(N * (1 - a.val_frac))); where = {"train": ev < cut, "val": ev >= cut, "test": ev >= cut}
+        else:
+            where = {"test": ev % a.holdout == 0, "val": ev % a.holdout == 1, "train": ev % a.holdout > 1}
         for name, sel in where.items():
             if not sel.any() or (test_only and name != "test"):
                 continue
             nsel = np.repeat(sel, cnt)
             c = {k: z[k][nsel] for k in NODE_KEYS}; c.update({k: z[k][sel] for k in EVENT_KEYS})
             c.update(n_nodes=cnt[sel], sample=np.full(int(sel.sum()), str(z["sample"])), part=np.full(int(sel.sum()), part))
+            ctx, c["sep"] = ctx_and_sep(c)
+            if CTX:
+                c["feat"] = np.hstack([c["feat"], ctx])
             sets[name].append(c)
+    if CTX:
+        meta["feature_names"] = meta["feature_names"] + CTX_NAMES
     return {k: Events(v) if v else None for k, v in sets.items()}, meta
 
 
@@ -147,7 +184,7 @@ def subset(ev, idx):
     for s, f in zip(ev.off[idx], ev.off[idx + 1]):
         nsel[s:f] = True
     order = np.sort(idx)
-    c = {k: getattr(ev, k)[nsel] for k in NODE_KEYS}; c.update({k: getattr(ev, k)[order] for k in EVENT_KEYS + ("sample", "part")})
+    c = {k: getattr(ev, k)[nsel] for k in NODE_KEYS}; c.update({k: getattr(ev, k)[order] for k in EVENT_KEYS + ("sample", "part", "sep")})
     c["n_nodes"] = np.diff(ev.off)[order]
     return Events([c])
 
@@ -233,6 +270,7 @@ class PFMaskFormer(nn.Module):
             self.register_buffer(name, torch.ones(size) if name in ("sd", "e_sd") else torch.zeros(size))
         w = torch.ones(n_cls + 1); w[-1] = NULL_WEIGHT
         self.register_buffer("cls_w", w)                                         # class weights of the cross-entropy
+        self.hard = bool(cfg.get("hard", False))
 
     def proxies(self, inc, x, b):
         """incidence-weighted sums over the nodes of every query: charge, line fit of position on time, size"""
@@ -258,7 +296,10 @@ class PFMaskFormer(nn.Module):
         mask = (torch.einsum("bqd,bld->bql", self.mask_net(qn), x) * s).masked_fill(b["pad"][:, None, :], -30.0)
         out = {"mask": mask, "cls": self.class_net(qn)}
         if final:
-            inc = (torch.einsum("bqd,bld->bql", self.inc_query(qn), self.inc_node(x)) * s).softmax(1)   # over the queries, per node
+            if self.hard:                                                        # hard mode: assignment from the mask logits
+                inc = mask.softmax(1)
+            else:
+                inc = (torch.einsum("bqd,bld->bql", self.inc_query(qn), self.inc_node(x)) * s).softmax(1)   # over the queries, per node
             prox, pooled, logq, u = self.proxies(inc.detach(), x, b)
             r = self.reg_net(torch.cat([qn, pooled, prox, out["cls"].detach().softmax(-1)], -1))
             d = u + r[..., 1:4]
@@ -318,10 +359,18 @@ def node_weights(b):
     return (w / w.sum(-1, keepdim=True))[:, None, :]
 
 
+def mask_target(b):
+    """mask target [B,P,L]: soft mode true incidence > MASK_MIN; hard mode the particle owning the largest share of the node"""
+    if not HARD:
+        return (b["inc"] > MASK_MIN).float()
+    own = Fn.one_hot(b["inc"].argmax(1), b["inc"].shape[1]).transpose(1, 2).float()     # [B,P,L]
+    return own * (b["inc"].amax(1, keepdim=True) > 0).float()
+
+
 def pair_costs(o, b, level):
     """matching cost of every (query, truth particle) pair; level 0 first layer, 1 intermediate, 2 final"""
     v = (~b["pad"])[:, None, :].float()
-    prob = o["mask"].sigmoid() * v; m = (b["inc"] > MASK_MIN).float()
+    prob = o["mask"].sigmoid() * v; m = mask_target(b)
     dice = 1 - (2 * torch.einsum("bql,bpl->bqp", prob, m) + 1) / (prob.sum(-1)[:, :, None] + m.sum(-1)[:, None, :] + 1)
     cost = W_DICE * dice
     if level >= 1:
@@ -337,10 +386,10 @@ def pair_costs(o, b, level):
 
 def layer_loss(o, b, idx, level, cls_w):
     """loss terms of one set of head outputs after matching (idx [B,P] = query of every truth particle)"""
-    pv = b["p_valid"].float(); n_obj = pv.sum().clamp(min=1)
+    pv = b["p_valid"].float() * b["ew"][:, None]; n_obj = pv.sum().clamp(min=1e-6)       # ew: per-event weight (--sep-weight)
     pick = lambda a: a.gather(1, idx[:, :, None].expand(-1, -1, a.shape[-1]))           # [B,Q,L] -> [B,P,L]
     v = (~b["pad"])[:, None, :].float(); nv = v.sum(-1)
-    ml = pick(o["mask"]); m = (b["inc"] > MASK_MIN).float()
+    ml = pick(o["mask"]); m = mask_target(b)
     bce = (Fn.binary_cross_entropy_with_logits(ml, m, reduction="none") * v).sum(-1) / nv
     p = ml.sigmoid() * v
     dice = 1 - (2 * (p * m).sum(-1) + 1) / (p.sum(-1) + m.sum(-1) + 1)
@@ -350,7 +399,8 @@ def layer_loss(o, b, idx, level, cls_w):
         tgt = torch.full((B, Q), C - 1, dtype=torch.long, device=idx.device)      # unmatched queries: no particle
         for k in range(idx.shape[1]):
             rows = b["p_valid"][:, k].nonzero()[:, 0]; tgt[rows, idx[rows, k]] = b["p_class"][rows, k]
-        L["cls"] = Fn.cross_entropy(o["cls"].flatten(0, 1), tgt.flatten(), weight=cls_w)
+        ce = Fn.cross_entropy(o["cls"].flatten(0, 1), tgt.flatten(), weight=cls_w, reduction="none")
+        wq = b["ew"][:, None].expand(B, Q).flatten(); L["cls"] = (ce * wq).sum() / (cls_w[tgt.flatten()] * wq).sum()
     if level == 2:
         ce = -(b["inc"] * torch.log(pick(o["inc"]) + 1e-8) * node_weights(b)).sum(-1)    # [B,P]
         L["inc"] = (ce * pv).sum(-1).mean()
@@ -574,8 +624,11 @@ def pick_device(name):
 
 
 def train(a):
-    global W_CLS, W_BCE, W_DICE, W_INC, W_REG, INC_BY_CHARGE
+    global W_CLS, W_BCE, W_DICE, W_INC, W_REG, INC_BY_CHARGE, NULL_WEIGHT, HARD, CTX, SEP_WEIGHT
+    CTX, SEP_WEIGHT = a.ctx_feats, a.sep_weight
+    HARD = a.hard
     W_CLS, W_BCE, W_DICE, W_INC, W_REG, INC_BY_CHARGE = a.w_cls, a.w_bce, a.w_dice, a.w_inc, a.w_reg, a.inc_by_charge
+    NULL_WEIGHT = a.null_weight; a.val_frac = a.val_frac or 0.0
     a.test_parts, a.val_parts, a.holdout = a.test_parts or TEST_PARTS, a.val_parts or VAL_PARTS, a.holdout or 0
     torch.manual_seed(a.seed); rng = np.random.default_rng(a.seed)
     dev = pick_device(a.device); amp = dev == "cuda" and not a.no_amp
@@ -597,9 +650,9 @@ def train(a):
         tr, va, te = (subset(x, rng.permutation(x.n)[:k]) for x, k in ((tr, 256), (va, 128), (te, 128)))
         a.epochs, a.batch = 2, 32
     cfg = dict(n_feat=tr.feat.shape[1], dim=a.dim, enc_layers=a.enc_layers, dec_layers=a.dec_layers, heads=a.heads, queries=a.queries,
-               dropout=a.dropout, R=meta["R"], feature_names=meta["feature_names"], classes=meta["classes"],
-               split=dict(test_parts=a.test_parts, val_parts=a.val_parts, holdout=a.holdout),
-               weights=dict(cls=W_CLS, bce=W_BCE, dice=W_DICE, inc=W_INC, reg=W_REG, inc_by_charge=INC_BY_CHARGE))
+               dropout=a.dropout, hard=HARD, R=meta["R"], feature_names=meta["feature_names"], classes=meta["classes"],
+               split=dict(test_parts=a.test_parts, val_parts=a.val_parts, holdout=a.holdout, val_frac=a.val_frac),
+               weights=dict(cls=W_CLS, bce=W_BCE, dice=W_DICE, inc=W_INC, reg=W_REG, inc_by_charge=INC_BY_CHARGE, null=NULL_WEIGHT, hard=HARD, sep=SEP_WEIGHT), ctx_feats=CTX)
     model = PFMaskFormer(cfg).to(dev); count = set_statistics(model, tr, a.class_weights)
     if a.init:                                                     # fine-tuning: start from the weights of another run
         ck = torch.load(a.init, map_location=dev); sd_new = model.state_dict()
@@ -672,6 +725,8 @@ def eval_run(a):
     split = ck["cfg"]["split"]                                     # the test events of the training, unless asked otherwise
     a.test_parts, a.val_parts = a.test_parts or split["test_parts"], a.val_parts or split["val_parts"]
     a.holdout = split["holdout"] if a.holdout is None else a.holdout
+    a.val_frac = split.get("val_frac", 0.0) if a.val_frac is None else a.val_frac
+    global CTX; CTX = bool(ck["cfg"].get("ctx_feats", False))
     S, meta = load_split(a.nodes, a, test_only=True)
     assert meta["feature_names"] == ck["cfg"]["feature_names"], "the nodes have other features than the checkpoint"
     say(f"eval {a.ckpt} of {a.run} on {S['test'].n} test events of {a.nodes} (anti-kT R = {meta['R']} m; trained at R = {ck['cfg']['R']} m), device {dev}")
@@ -688,6 +743,8 @@ def main():
     ap.add_argument("--test-parts", nargs="+", default=None, help=f"default {' '.join(TEST_PARTS)} (eval: those of the training)")
     ap.add_argument("--val-parts", nargs="+", default=None, help=f"default {' '.join(VAL_PARTS)}")
     ap.add_argument("--holdout", type=int, default=None, help="split inside every part instead: event %% K == 0 test, 1 validation, rest training")
+    ap.add_argument("--val-frac", type=float, default=None, help="split inside every part instead: the last fraction F of the events is validation, the rest training; the test report uses the validation events")
+    ap.add_argument("--null-weight", type=float, default=NULL_WEIGHT, help="weight of the no-particle class in the cross-entropy (GLOW 0.5)")
     ap.add_argument("--n-train", type=int, default=0, help="at most this many training events (random)")
     ap.add_argument("--cap-per-sample", type=int, default=0, help="at most this many training events of every sample")
     ap.add_argument("--dim", type=int, default=DIM); ap.add_argument("--enc-layers", type=int, default=ENC_LAYERS)
@@ -699,6 +756,9 @@ def main():
     ap.add_argument("--patience", type=int, default=PATIENCE); ap.add_argument("--time-limit", type=float, default=0.0, help="hours")
     for name, val in (("cls", W_CLS), ("bce", W_BCE), ("dice", W_DICE), ("inc", W_INC), ("reg", W_REG)):
         ap.add_argument(f"--w-{name}", type=float, default=val, help=f"loss weight (GLOW: {val:g})")
+    ap.add_argument("--ctx-feats", action="store_true", help="append per-node event-relative features (distance / time residual to the earliest node and the charge centroid, charge share)")
+    ap.add_argument("--sep-weight", type=float, default=1.0, help="loss weight of the events whose lepton light reaches > 1.5 x farther than the hadron light (truth; training emphasis only)")
+    ap.add_argument("--hard", action="store_true", help="hard loss: mask target = majority owner of every node, incidence = softmax over the queries of the mask logits (use with --w-inc 0)")
     ap.add_argument("--inc-by-charge", action="store_true", help="incidence loss: weight every node by its charge instead of equally")
     ap.add_argument("--class-weights", choices=["none", "inverse"], default="none", help="class weights of the cross-entropy: none, or inverse frequency")
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--device", default="auto", help="auto | cuda | cpu")
