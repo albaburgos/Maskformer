@@ -1,9 +1,13 @@
-"""Export one test event of a recotruth run (per-pulse reco vs truth + event truth + predicted objects) and gather the summary files
-into <study>/summary/ for copying to a laptop.
+"""Export one test event of a reco-truth run for an event display, and gather the summary files of the run in <study>/summary/.
+
   python export_event.py --study <study dir> [--R 5] [--tag scratch] [--event PART:EVENT]
+
 Default event: both objects identified, track light share 0.4-0.6, 80-250 pulses, overlap closest to the median of those events.
-Outputs summary/event_<part>_<event>_pulses.csv (x y z [m], t [ns from first pulse], q [PE], dom, node, true / predicted track share,
-predicted owner), summary/event_<part>_<event>_truth.json (event truth, scores, predicted objects)."""
+  summary/event_<part>_<event>_pulses.csv   per pulse: x y z [m], t [ns from the first pulse], q [PE], dom, node, true / predicted
+                                            track share, predicted owner
+  summary/event_<part>_<event>_truth.json   event truth, scores, predicted objects
+  and copies of report.md, the plots, seg_report.txt, test_report.txt, seg_events.csv, seg_multiplicity.csv, log.txt
+"""
 import argparse, csv, json, os, shutil, numpy as np
 
 
@@ -20,6 +24,7 @@ def main():
     else:
         c = [r for r in ev if r["identified_soft_cascade"] == "1.0000" and r["identified_soft_track"] == "1.0000"
              and 80 <= int(r["n_pulses"]) <= 250 and 0.4 <= float(r["q_track"]) / (float(r["q_track"]) + float(r["q_cascade"])) <= 0.6]
+        if not c: raise SystemExit("no event passes the default choice: give --event PART:EVENT")
         med = np.median([float(r["overlap_q"]) for r in c]); row = min(c, key=lambda r: abs(float(r["overlap_q"]) - med))
     part, e = row["part"], int(row["event"])
     i = int(np.flatnonzero((s["part"] == part) & (s["event"] == e))[0]); lo, hi = s["offsets"][i], s["offsets"][i + 1]
@@ -33,7 +38,7 @@ def main():
         w = csv.writer(f); w.writerow(["x_m", "y_m", "z_m", "t_ns", "q_pe", "dom", "node", "true_track_share", "pred_track_share", "pred_owner"])
         for k in range(hi - lo):
             w.writerow([*(f"{v:.2f}" for v in h[k, :3]), f"{h[k, 3]:.1f}", f"{h[k, 4]:.3f}", int(s["dom"][lo + k]), int(s["node"][lo + k]),
-                        "" if np.isnan(tt[k]) else f"{tt[k]:.4f}", f"{pt[k]:.4f}", src[s["pred_owner"][lo + k]] if s["pred_owner"][lo + k] >= 0 else "none"])
+                        "" if np.isnan(tt[k]) else f"{tt[k]:.4f}", f"{pt[k]:.4f}", src[s["pred_owner"][lo + k]] if s["pred_owner"][lo + k] < len(src) else "none"])
     objs = []
     p = os.path.join(run, "test_objects.csv")
     if os.path.exists(p):

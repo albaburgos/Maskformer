@@ -1,80 +1,38 @@
-"""WhaT reco-truth stage 1 (icetray): the stage-3 events of Alex Wen's WhaT selection (v7 m1 parquet) in their Level2 i3 files ->
-PMTResponseSimulator -> flat per-pulse dumps for match_what.py.  Variant of ../common/recotruth/extract.py (unchanged) for
-LeptonInjector + MuonGun files and per-split events.
+"""WhaT reco-truth step 1 (icetray): LeptonInjector Level2 files -> PMT simulation -> flat per-pulse dumps for match_what.py.
 
-Events  = InIceSplit P frames, keyed (run_id, event_id, sub_event_id) as WhaT stage 0 (one event per split).  With an m1 parquet only the
-          splits listed there (= events passing the stage-3 cut, with Alex's truth `morphology`); without one (MuonGun lists, "-") every
-          InIceSplit split with >= --min-srt-doms SRT DOMs.
-Reco    = SRTInIcePulses of that P frame (the pulses the stage-3 parquet holds; width -> ATWD flag as meows).
-Truth   = the Q frame's noise-free PEs (I3MCPESeriesMapWithoutNoise), shared by its splits; object per PE from the MCPE ParticleIDMap:
-          0 lepton (charged lepton of the neutrino interaction + descendants), 1 hadrons (rest of the neutrino tree), 2 other (anything
-          under a non-neutrino primary or in BackgroundI3MCTree: cosmic-ray overlay, the MuonGun muon).  Files without an ID map
-          (MuonGun) -> every PE 'other'.  IDs not found in any tree -> 'other' (counted).
-MC pulses: PMTResponseSimulator MergeHits=False, merged in python (timeMergeHits 0.2 ns) keeping exact PE / afterpulse counts per object.
-Event truth: interacting neutrino (LI: primary with a non-neutrino daughter), lepton / hadrons energy + direction, vertex; brightest
-'other' muon (most energetic MuMinus/MuPlus under a non-neutrino primary) energy + direction; m1 morphology / event_class (-2 = no m1).
+  $ICETRAY_SHELL python extract_what.py --list lists_l2/li_22703_CC.txt --first 0 --n 1 --out dump/li_22703_CC_000.npz
 
-  $ICETRAY_SHELL python extract_what.py --list lists/li_22703_CC.txt --first 0 --n 5 --out dump/li_22703_CC_000.npz
+The counterpart of maskformer/recotruth/extract.py (whose helpers it uses) for LeptonInjector files, with one event per split.
+--list holds lines "<Level2 i3 file> <m1 parquet or ->".
+  Events       InIceSplit P frames, keyed (run_id, event_id, sub_event_id).  With an m1 parquet of the WhaT stage-3 selection: only
+               the splits listed there, with the selection's truth morphology and event_class.  With "-": every split with at
+               least --min-srt-doms SRT DOMs (the Level2 sample; morphology -2).
+  Reco pulses  SRTInIcePulses of the P frame, digitizer flag (ATWD if width < 6 ns).
+  MCPEs        the noise-free PEs of the Q frame, shared by its splits, with their truth object from the ParticleIDMap: 0 lepton,
+               1 hadrons (as extract.py), 2 other = anything under a non-neutrino primary or in BackgroundI3MCTree (the cosmic-ray
+               overlay).  PEs without a particle id, or whose particle is in no tree, count as other (n_unknown_pid).
+  MC pulses    as extract.py.
+  Event truth  interacting neutrino, energy and direction of the lepton and of the hadrons, vertex; energy and direction of the
+               most energetic 'other' muon.
 """
-import argparse, os, time
+import argparse, os, sys, time
 import numpy as np
-from icecube import icetray, dataio, dataclasses, simclasses, phys_services
+from icecube import icetray, dataio, dataclasses, phys_services       # dataio: I3Reader
 from icecube.icetray import I3Tray
-icetray.load("DOMLauncher", False)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "maskformer", "recotruth"))
+from extract import (P, HADRONS, OTHER, SRC_NAMES, GCD, PE_KEYS, MC_KEYS, pid_key, dom_id, in_ice, direction, source_class,   # noqa: E402
+                     interacting_neutrino, final_state, truth_objects, add_pes, add_mc_pulses)
 
-LEPTON, HADRONS, OTHER = 0, 1, 2
-P = dataclasses.I3Particle
-LEPTON_TYPES = (P.EMinus, P.EPlus, P.MuMinus, P.MuPlus, P.TauMinus, P.TauPlus)
 MUONS = (P.MuMinus, P.MuPlus)
-SRC_NAMES = ["pe", "afterpulse", "early_afterpulse", "prepulse", "elastic_latepulse", "inelastic_latepulse"]
-GCD = "/cvmfs/icecube.opensciencegrid.org/data/GCD/GeoCalibDetectorStatus_2020.Run134142.Pass2_V0.i3.gz"
-
-
-def pid_key(pid): return (int(pid.majorID), int(pid.minorID))
-def dom_id(om): return 60 * (om.string - 1) + om.om - 1
-def in_ice(om): return om.om <= 60 and om.string <= 86
-def u(p): return np.array([p.dir.x, p.dir.y, p.dir.z])
-
-
-def source_class(tree, bkg=None):
-    cls = {}; prim = {pid_key(p.id): p for p in tree.get_primaries()}
-    for p in tree:
-        chain = [p]
-        while tree.has_parent(chain[-1]) and len(chain) < 10000: chain.append(tree.parent(chain[-1]))
-        top = prim.get(pid_key(chain[-1].id))
-        if top is None or not top.is_neutrino: cls[pid_key(p.id)] = OTHER
-        elif len(chain) >= 2 and chain[-2].type in LEPTON_TYPES: cls[pid_key(p.id)] = LEPTON
-        else: cls[pid_key(p.id)] = HADRONS
-    if bkg is not None:
-        for p in bkg: cls.setdefault(pid_key(p.id), OTHER)
-    return cls
-
-
-def interacting_neutrino(tree):
-    best = None
-    for p in tree:
-        if not p.is_neutrino or not any(not x.is_neutrino for x in tree.get_daughters(p)): continue
-        q = p
-        while tree.has_parent(q): q = tree.parent(q)
-        if q.is_neutrino and (best is None or p.energy > best.energy): best = p
-    return best
 
 
 def other_muon(tree, cls, bkg=None):
+    """most energetic muon of the 'other' light"""
     best = None
     for t in ([tree] + ([bkg] if bkg is not None else [])):
         for p in t:
             if p.type in MUONS and cls.get(pid_key(p.id), OTHER) == OTHER and np.isfinite(p.energy) and (best is None or p.energy > best.energy): best = p
     return best
-
-
-def time_merge(t, window=0.2):
-    n = len(t); g = np.empty(n, np.int64); i = k = 0
-    while i < n:
-        j = i + 1
-        while j < n and t[j] - t[i] <= window: j += 1
-        g[i:j] = k; k += 1; i = j
-    return g, k
 
 
 def m1_events(path):
@@ -91,27 +49,21 @@ def main():
     ap.add_argument("--list", required=True); ap.add_argument("--first", type=int, default=0); ap.add_argument("--n", type=int, default=5)
     ap.add_argument("--out", required=True); ap.add_argument("--gcd", default=GCD); ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--srt", default="SRTInIcePulses"); ap.add_argument("--min-srt-doms", type=int, default=8, help="splits kept without an m1 list")
-    ap.add_argument("--max-events", type=int, default=0)
-    ap.add_argument("--keep-prob", type=float, default=1.0, help="keep a Q frame with this probability (seeded; MuonGun volume)"); ap.add_argument("--merge-window", type=float, default=0.2)
+    ap.add_argument("--max-events", type=int, default=0); ap.add_argument("--merge-window", type=float, default=0.2)
     a = ap.parse_args(); os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     rows = [l.split() for l in open(a.list) if l.strip()][a.first:a.first + a.n]
-    S = simclasses.I3MCPulse.I3MCPulseSource
-    SRC = {int(S.PE): 0, int(S.AFTER_PULSE): 1, int(S.EARLY_AFTER_PULSE): 2, int(S.PRE_PULSE): 3, int(S.ELASTIC_LATE_PULSE): 4, int(S.INELASTIC_LATE_PULSE): 5}
-    pe = {k: [] for k in ["ev", "dom", "t", "npe", "obj"]}
-    mc = {k: [] for k in ["ev", "dom", "t", "q", "src", "pe_lep", "pe_had", "pe_oth", "ap_lep", "ap_had", "ap_oth"]}
+    pe = {k: [] for k in PE_KEYS}; mc = {k: [] for k in MC_KEYS}
     rc = {k: [] for k in ["ev", "split", "dom", "t", "q", "width", "atwd"]}
-    QK = ["q_file", "q_run", "q_event", "nu_pdg", "interaction", "E_nu_gev", "E_lep_gev", "lep_dir", "lep_type", "E_had_gev", "had_dir", "vertex",
+    QK = ["q_run", "q_event", "nu_pdg", "interaction", "E_nu_gev", "E_lep_gev", "lep_dir", "lep_type", "E_had_gev", "had_dir", "vertex",
           "nu_dir", "E_oth_gev", "oth_dir", "has_idmap", "n_unknown_pid"]
     SK = ["s_q", "s_sub", "morphology", "event_class"]
     qv = {k: [] for k in QK}; sv = {k: [] for k in SK}
-    rng = np.random.default_rng(a.seed)
-    st = dict(t0=time.time(), file=-1, want=None, cur=None, nf=0, nonsel=0)
+    st = dict(t0=time.time(), cur=None)                                # cur: the selected Q frame the following P frames belong to
 
     files = [r[0] for r in rows]; m1 = [r[1] if len(r) > 1 and r[1] != "-" else None for r in rows]
     wants = [m1_events(p) if p else None for p in m1]
     n_m1 = sum(sum(len(v) for v in w.values()) for w in wants if w is not None)
-
-    want = None                                                        # merged (run, event) -> splits over all m1 files (run ids differ per file)
+    want = None                                                        # (run, event) -> splits, merged over the m1 files (run ids differ per file)
     if any(w is not None for w in wants):
         want = {}
         for w in wants:
@@ -120,69 +72,44 @@ def main():
                 want[k] = v
 
     def select(fr):
+        st["cur"] = None
         if "I3EventHeader" not in fr or "I3MCPESeriesMapWithoutNoise" not in fr: return False
-        h = fr["I3EventHeader"]; fi = -1
+        h = fr["I3EventHeader"]; subs = None
         if want is not None:
             subs = want.get((int(h.run_id), int(h.event_id)))
-            if not subs: st["cur"] = None; st["nonsel"] += 1; return False
-        else:
-            subs = None
-        if a.max_events and len(sv["s_q"]) >= a.max_events: st["cur"] = None; return False
-        if a.keep_prob < 1.0 and rng.random() >= a.keep_prob: st["cur"] = None; return False
+            if not subs: return False
+        if a.max_events and len(sv["s_q"]) >= a.max_events: return False
         tk = "I3MCTree" if "I3MCTree" in fr else "I3MCTree_preMuonProp" if "I3MCTree_preMuonProp" in fr else None
-        if tk is None: st["cur"] = None; st["notree"] = st.get("notree", 0) + 1; return False
+        if tk is None: return False
         tree = fr[tk]; bkg = fr["BackgroundI3MCTree"] if "BackgroundI3MCTree" in fr else None
         cls = source_class(tree, bkg); nu = interacting_neutrino(tree)
-        lep = had = None; hads = []
-        if nu is not None:
-            d = tree.get_daughters(nu); v = d[0].pos if d else nu.pos
-            leps = [x for x in d if x.type in LEPTON_TYPES]; hads = [x for x in d if x.type not in LEPTON_TYPES and not x.is_neutrino]
-            lep = leps[0] if leps else None; had = max(hads, key=lambda x: x.energy) if hads else None
-            it = 1 if lep is not None else 2
-        else:
-            v = None; it = 0
-        om_ = other_muon(tree, cls, bkg)
+        v, lep, hads, had = final_state(tree, nu) if nu is not None else (None, None, [], None)
+        it = 0 if nu is None else 1 if lep is not None else 2          # no neutrino / CC / NC
+        om_ = other_muon(tree, cls, bkg); u = direction
         nan3 = np.full(3, np.nan)
-        vals = [fi, int(h.run_id), int(h.event_id), int(nu.pdg_encoding) if nu else 0, it, float(nu.energy) if nu else np.nan,
+        vals = [int(h.run_id), int(h.event_id), int(nu.pdg_encoding) if nu else 0, it, float(nu.energy) if nu else np.nan,
                 float(lep.energy) if lep else np.nan, u(lep) if lep else (u(nu) if nu else nan3), int(lep.pdg_encoding) if lep else 0,
                 float(sum(x.energy for x in hads)) if hads else np.nan, u(had) if had else (u(nu) if nu else nan3),
                 np.array([v.x, v.y, v.z]) if v is not None else nan3, u(nu) if nu else nan3,
                 float(om_.energy) if om_ else np.nan, u(om_) if om_ else nan3, "I3MCPESeriesMapParticleIDMap" in fr, 0]
         for k, x in zip(QK, vals): qv[k].append(x)
-        st["cur"] = dict(q=len(qv["q_run"]) - 1, subs=subs, cls=cls, run=int(h.run_id), event=int(h.event_id), used=False)
-        fr["I3MCPESeriesMap"] = fr["I3MCPESeriesMapWithoutNoise"]
+        st["cur"] = dict(q=len(qv["q_run"]) - 1, subs=subs, cls=cls, run=int(h.run_id), event=int(h.event_id))
+        fr["I3MCPESeriesMap"] = fr["I3MCPESeriesMapWithoutNoise"]      # PMTResponseSimulator reads <Input> + <Input>ParticleIDMap
         return True
 
     def dump(fr):
-        c = st["cur"]; e = c["q"]; cls = c["cls"]; unk = [0]
-        def obj(idm, om, n):
-            ob = np.full(n, OTHER, np.int8)
-            if idm is not None and om in idm:
-                for pid, idx in idm[om].items():
-                    k = pid_key(pid); cl = cls.get(k)
-                    if cl is None: unk[0] += len(idx); cl = OTHER
-                    ob[np.fromiter(idx, int)] = cl
-            return ob
-        pes = fr["I3MCPESeriesMap"]; pidm = fr["I3MCPESeriesMapParticleIDMap"] if "I3MCPESeriesMapParticleIDMap" in fr else None
-        for om, ser in pes.items():
+        c = st["cur"]; e = c["q"]; cls = c["cls"]; unknown = 0
+        pidm = fr["I3MCPESeriesMapParticleIDMap"] if "I3MCPESeriesMapParticleIDMap" in fr else None
+        idm = fr["I3MCPulseSeriesMapUnmergedParticleIDMap"] if "I3MCPulseSeriesMapUnmergedParticleIDMap" in fr else None
+        for om, ser in fr["I3MCPESeriesMap"].items():
             if not in_ice(om) or len(ser) == 0: continue
-            n = len(ser)
-            pe["ev"].append(np.full(n, e)); pe["dom"].append(np.full(n, dom_id(om))); pe["t"].append(np.array([p.time for p in ser]))
-            pe["npe"].append(np.array([p.npe for p in ser], np.int32)); pe["obj"].append(obj(pidm, om, n))
-        pm = fr["I3MCPulseSeriesMapUnmerged"]; idm = fr["I3MCPulseSeriesMapUnmergedParticleIDMap"] if "I3MCPulseSeriesMapUnmergedParticleIDMap" in fr else None
-        for om, ps in pm.items():
+            ob, n = truth_objects(pidm, om, len(ser), cls, OTHER); unknown += n; add_pes(pe, e, om, ser, ob)
+        for om, ps in fr["I3MCPulseSeriesMapUnmerged"].items():
             if not in_ice(om) or len(ps) == 0: continue
-            n = len(ps); ob = obj(idm, om, n) if idm is not None else np.full(n, OTHER if pidm is None else HADRONS, np.int8)
-            t = np.array([p.time for p in ps]); q = np.array([p.charge for p in ps]); src = np.array([SRC.get(int(p.source), -1) for p in ps])
-            o = np.argsort(t, kind="stable"); t, q, src, ob = t[o], q[o], src[o], ob[o]
-            g, k = time_merge(t, a.merge_window); first = np.r_[0, np.flatnonzero(np.diff(g)) + 1]
-            qg = np.bincount(g, q, k); tg = np.where(qg > 0, np.bincount(g, q * t, k) / np.where(qg > 0, qg, 1), t[first])
-            is_ap = (src == 1) | (src == 2)
-            mc["ev"].append(np.full(k, e)); mc["dom"].append(np.full(k, dom_id(om))); mc["t"].append(tg); mc["q"].append(qg); mc["src"].append(src[first])
-            for nm, cc in (("lep", LEPTON), ("had", HADRONS), ("oth", OTHER)):
-                mc["pe_" + nm].append(np.bincount(g, (~is_ap & (ob == cc)).astype(float), k).astype(np.int32))
-                mc["ap_" + nm].append(np.bincount(g, (is_ap & (ob == cc)).astype(float), k).astype(np.int32))
-        qv["n_unknown_pid"][e] = unk[0]
+            if idm is not None: ob, n = truth_objects(idm, om, len(ps), cls, OTHER); unknown += n
+            else: ob = np.full(len(ps), OTHER if pidm is None else HADRONS, np.int8)      # no particle ids for the pulses
+            add_mc_pulses(mc, e, om, ps, ob, a.merge_window)
+        qv["n_unknown_pid"][e] = unknown
         if e % 200 == 0: print(f"Q frame {e} : {len(sv['s_q'])} splits, {time.time() - st['t0']:.0f} s", flush=True)
         return True
 

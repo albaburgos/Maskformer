@@ -1,15 +1,15 @@
-"""LI-only view of a WhaT study with unique file stems (2026-12-09 nuvsmu plan, step 1).
-
-match_what.py --tag writes <sample>_<stream>_part_NNNN.npz per stream, so (sample, part) repeats across streams, while
-pf_maskformer.py keys events by (sample, part, event) and seg_vs_truth.py opens <npz-dir>/<sample>_part_<part>.npz.
-Here every LI hits file (MuonGun skipped) gets a global part number per sample and is symlinked (no copy) as
-  <study>/npz_li/<sample>_part_NNNN.npz        -> ../npz/<sample>_<stream>_part_MMMM.npz
-  <study>/clusters_li/<sample>_part_NNNN_R5.npz -> ../clusters/<sample>_<stream>_part_MMMM_R5.npz
-plus npz_li/map.csv (new stem, sample, part, stream, old stem, events).
+"""One numbering for the hits files of all streams, by symlinks.
 
   python link_li.py --study <study> [--R 5]
+
+match_what.py --tag writes <sample>_<stream>_part_NNNN.npz per stream, so (sample, part) repeats across the streams, while
+pf_maskformer.py keys the events by (sample, part, event) and seg_vs_truth.py opens <npz-dir>/<sample>_part_<part>.npz.  Here every
+hits file of a LeptonInjector stream (li_<set>_<CC|NC>) gets a part number that is unique within its sample and is linked (no copy) as
+  <study>/npz_li/<sample>_part_NNNN.npz         -> ../npz/<sample>_<stream>_part_MMMM.npz
+  <study>/clusters_li/<sample>_part_NNNN_R5.npz -> ../clusters/<sample>_<stream>_part_MMMM_R5.npz
+with npz_li/map.csv (new stem, sample, part, stream, old stem, events).
 """
-import argparse, csv, glob, os, re
+import argparse, csv, os, re
 import numpy as np
 
 

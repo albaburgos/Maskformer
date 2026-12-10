@@ -1,15 +1,15 @@
-"""L2 plan step 3 input (2026-12-09, Alba: "use alex's pre-processed stage 3 event selection + maskformer"): the MaskFormer hits files are
-built from the SRTInIcePulses of Alex Wen's WhaT v7 stage-3 parquets (m1: x, y, z, t, q, string_id, sensor_id per pulse), i.e. exactly
-what his selection hands on.  Per-pulse truth (hit_frac, hit_parent) and event truth are ATTACHED afterwards from our own matched npz files
-(match_what.py) for scoring only; the join key is (run, event_id, sub_event_id, n_pulses) and the pulses must agree one by one (t, q) --
-n_pulses + the pulse check guard against key collisions.
+"""Stage-3 events for inference: hits files built from the SRTInIcePulses of the WhaT stage-3 parquets (m1: x, y, z, t, q, string_id,
+sensor_id per pulse), i.e. the pulses the selection hands on.
 
-Pulse order / layout as match_what.py: time order (ties in the truth file's order, after a (t, DOM, q) check); hits [P, 5] = DOM x, y, z, t - t_first(event), q; hit_dom = 60 (string - 1) + om - 1.
-Events without a truth match are kept only with --keep-unmatched (hit_frac NaN -> no truth objects); counted either way.
+  python s3_parquet_hits.py --lists lists/li_*.txt --truth "<study>/run1/npz/*_part_*.npz" --out <study>/s3/npz_li [--per-part 4000]
 
-  python s3_parquet_hits.py --lists lists/li_*.txt --truth "run1/npz_li_test/*_part_*.npz" --out l2/s3/npz_li [--per-part 4000]
+The per-pulse truth (hit_frac, hit_parent) and the event truth are attached from matched hits files of the same events
+(extract_what.py on the m1 lists, then match_what.py); they are used for the scoring only.  The join key is (run, event_id,
+sub_event_id, n_pulses), and the pulses must also agree one by one in DOM, t and q, which guards against key collisions.  Events
+without a truth match are dropped (counted).
+Layout as match_what.py: hits [P, 5] = DOM x, y, z, t - t_first, q in the pulse order of the truth file; hit_dom = 60 (string - 1) + om - 1.
 """
-import argparse, glob, os, sys
+import argparse, glob, os
 from collections import defaultdict
 import numpy as np, pyarrow.parquet as pq
 
@@ -20,9 +20,8 @@ SCALAR_KEYS = ("sample", "sources", "hits_source")
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lists", nargs="+", required=True, help="list files, column 2 = m1 parquet")
-    ap.add_argument("--truth", required=True, help="glob of matched npz files (match_what.py / build_li_bal.py layout)")
+    ap.add_argument("--truth", required=True, help="glob of matched hits files (match_what.py)")
     ap.add_argument("--out", required=True); ap.add_argument("--per-part", type=int, default=4000)
-    ap.add_argument("--keep-unmatched", action="store_true")
     a = ap.parse_args(); os.makedirs(a.out, exist_ok=True)
 
     # truth index: key -> (file, event index)
@@ -35,7 +34,7 @@ def main():
     print(f"truth: {len(tfiles)} files, {len(idx)} keys", flush=True)
 
     m1 = [l.split()[1] for L in a.lists for l in open(L) if l.strip() and len(l.split()) > 1 and l.split()[1] != "-"]
-    by_sample = defaultdict(list); st = dict(parquet_events=0, matched=0, no_truth=0, pulse_mismatch=0, ambiguous=0, unmatched_kept=0)
+    by_sample = defaultdict(list); st = dict(parquet_events=0, matched=0, no_truth=0, pulse_mismatch=0, ambiguous=0)
     for p in m1:
         t = pq.read_table(p, columns=["I3EventHeader", "SRTInIcePulses"]).to_pydict()
         for h, s in zip(t["I3EventHeader"], t["SRTInIcePulses"]):
@@ -53,21 +52,17 @@ def main():
             if cand: dom, hits = dom_m, hits_m
             if len(cand) > 1: st["ambiguous"] += 1
             if not cand:
-                st["no_truth" if k not in idx else "pulse_mismatch"] += 1
-                if not a.keep_unmatched: continue
-                st["unmatched_kept"] += 1; by_sample["unmatched"].append((None, None, dom, hits, p, h)); continue
+                st["no_truth" if k not in idx else "pulse_mismatch"] += 1; continue
             f, i = cand[0]; st["matched"] += 1
-            by_sample[str(T[f]["sample"])].append((f, i, dom, hits, p, h))
+            by_sample[str(T[f]["sample"])].append((f, i, dom, hits, p))
     print(st, flush=True)
 
     for smp, evs in by_sample.items():
         for part, s0 in enumerate(range(0, len(evs), a.per_part)):
-            chunk = evs[s0:s0 + a.per_part]; f0 = chunk[0][0]
-            if f0 is None: raise SystemExit("--keep-unmatched output not implemented (no template truth file)")
-            d0 = T[f0]; n0 = len(d0["offsets"]) - 1
+            chunk = evs[s0:s0 + a.per_part]; d0 = T[chunk[0][0]]; n0 = len(d0["offsets"]) - 1
             ev_keys = [k for k in d0.files if k not in HIT_KEYS + SCALAR_KEYS + ("offsets",) and d0[k].ndim >= 1 and d0[k].shape[0] == n0]
             out = {k: [] for k in ev_keys}; H = {k: [] for k in HIT_KEYS}; off = [0]; src = []
-            for f, i, dom, hits, p, h in chunk:
+            for f, i, dom, hits, p in chunk:
                 d = T[f]; a0, a1 = d["offsets"][i], d["offsets"][i + 1]
                 for k in ev_keys: out[k].append(d[k][i])
                 H["hits"].append(hits); H["hit_dom"].append(dom.astype(d["hit_dom"].dtype))

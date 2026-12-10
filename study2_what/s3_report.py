@@ -1,15 +1,14 @@
-"""L2 plan step 3 report (2026-12-09; MuonGun part dropped 2026-12-10): MaskFormer (trained on LI Level2) applied at inference to
-Alex Wen's WhaT v7 stage-3 events (SRTInIcePulses from his parquets, s3_parquet_hits.py).  Can it remove the coincident muons?
+"""Coincident-muon removal on the stage-3 events: report of a MaskFormer run applied to the hits files of s3_parquet_hits.py.
 
-Input = seg_vs_truth.py output (<run>/seg_multiplicity.csv: n_pred_neutrino, n_pred_muon, q_in_mu_seg = predicted muon share of the
-event's reco charge, true_mu_share = true muon share of the charge of the pulses with MC light) on the run1 LI stage-3 test events
-(event % 5 == 0 of the % 5 == 0 files, natural rate), event truth s = q_oth_mc / q_mc:
-  coincident (s >= --coinc-min)  neutrino + overlay muon: the muon light should be found and removed, the neutrino kept
-  single (s = 0)                 neutrino only: no muon should be found, nothing removed
-Removal of the muon light = the pulses of the predicted muon object; its quality = |predicted - true muon share|, per s bin.
+  python s3_report.py --li-run <study>/s3/mf_nodes_R5_li/l2_scratch --li-npz <study>/s3/npz_li --out <study>/s3_report
+
+Input: seg_multiplicity.csv of the run (seg_vs_truth.py: n_pred_neutrino, n_pred_muon, q_in_mu_seg = predicted muon share of the
+event's reco charge, true_mu_share = true muon share of the charge of the pulses with MC light) and the hits files for the event
+truth s = q_oth_mc / q_mc, the muon share of the MC charge:
+  coincident (s >= --coinc-min)   neutrino + overlay muon: the muon light should be found and removed, the neutrino kept
+  single (s = 0)                  neutrino only: no muon should be found, nothing removed
+The light removed is that of the pulses in the predicted muon segments; its quality is |predicted - true muon share|, per s bin.
 Counts are unweighted.  -> <out>.md + <out>.png
-
-  python s3_report.py --li-run l2/s3/mf_nodes_R5_li/l2_scratch --li-npz l2/s3/npz_li --out l2/s3_report
 """
 import argparse, os
 import numpy as np, pandas as pd
@@ -36,7 +35,7 @@ def main():
     single, coinc = L[L.s == 0], L[L.s >= a.coinc_min]
     err = lambda D: np.abs(D.q_in_mu_seg - D.true_mu_share)
     o = [f"# Stage-3 coincident-muon removal {a.label}", "",
-         f"LI stage-3 test events (Alex's v7 parquet pulses): {len(L)}; single s = 0: {len(single)}, coincident s >= {a.coinc_min}: {len(coinc)} "
+         f"LI stage-3 events (SRT pulses of the selection's parquets): {len(L)}; single s = 0: {len(single)}, coincident s >= {a.coinc_min}: {len(coinc)} "
          f"({pct(len(coinc) / max(len(L), 1))}), in between: {len(L) - len(single) - len(coinc)}. Unweighted counts.", "",
          "## Coincident events: muon found and removed, neutrino kept", "",
          "| true muon share s | events | muon found | neutrino kept | removed share (median) | true share (median) | abs error mean | within 0.1 |",

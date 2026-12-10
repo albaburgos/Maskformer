@@ -1,7 +1,9 @@
-"""L2 dumps: MC pulses (PMTResponseSimulator) vs MCPE truth, per Q frame, DOM and object (lepton / hadrons / other):
-sum of PE-source photoelectrons in the MC pulses (mc_pe_*) must equal the sum of MCPE npe (pe_npe by pe_obj); fails if the
-pulse-level ParticleIDMap was missing (extract_what falls back to all-hadrons) or IDs were lost.
-  python check_pmt.py l2/dump/<file>.npz [...]"""
+"""Check of the extract_what.py dumps: per Q frame, DOM and object (lepton / hadrons / other) the photo-electrons counted in the MC
+pulses (mc_pe_*) must equal the MCPEs (pe_npe by pe_obj).  A mismatch means particle ids were lost between the PEs and the pulses
+(e.g. no pulse-level ParticleIDMap, for which extract_what.py falls back to hadrons).
+
+  python check_pmt.py <study>/dump/<file>.npz [...]
+"""
 import sys, numpy as np
 for f in sys.argv[1:]:
     d = np.load(f); nq = len(d["q_run"]); key = lambda ev, dom: ev.astype(np.int64) * 5160 + dom

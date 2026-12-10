@@ -1,21 +1,24 @@
-"""Reco-truth stage 2 (numpy): extract.py dumps -> truth of every reco pulse -> MaskFormer hits files (pf_nodes.py input).
-
-meows two-step association (logic of meows record_mcpulse_truth_flags / record_reco_pulse_truth_flags; constants of meows globals.py):
- step 1  MCPE -> MC pulse   MC pulse of source PE: MCPEs of its DOM with time in [t + PE_WIN[0], t + PE_WIN[1]) -> signal, else noise;
-                            other sources keep their flag.  (With the noise-free input "noise" only flags PEs that the PMT jitter put
-                            more than 8 ns before the pulse: --pe-win -30 8 removes them.)
- step 2  MC pulse -> reco   window [t + w0, t + w1), w = ATWD_WIN if width < 6 ns else FADC_WIN; any signal MC pulse -> signal, else
-                            the flag of the closest MC pulse in the window, else unknown.
-Truth share of every matched reco pulse (>= 1 MC pulse in its window):
-    share = N_PE(lepton) / (N_PE(lepton) + N_PE(hadrons))   exact photo-electron counts of the MC pulses in the window (extract.py);
-    windows holding afterpulses only use the afterpulses' parent PEs; NaN if only cosmic-ray light (share_src 2) or no match (-1).
-    lepton = the track for numu CC, the e / tau shower for nue / nutau CC; NC events have no lepton (share 0).
-Hits files: per sample (<flav>_lh for CC, nc_lh for NC) --parts files <out>/npz/<sample>_part_XXXX.npz in the pf_nodes.py layout:
-hits [P, 5] (DOM x, y, z, t - t_first, charge; time-sorted per event), hit_dom, hit_frac [P, 3] = [share, 1 - share, 0] (NaN = noise:
-belongs to no object), hit_parent (0 truth / 2 noise), offsets, event truth.  Pulses: --pulses srt (SRTInIcePulses) or all (InIcePulses).
-Also <out>/labels.npz (every reco and MC pulse: labels, shares, PE counts) and <out>/report.md.
+"""Reco-truth step 2 (numpy): extract.py dumps -> truth of every reco pulse -> hits files for pf_nodes.py.
 
   python match.py --dumps "<study>/dump/part_*.npz" --out <study> [--pulses srt] [--parts 4]
+
+Two-step association of meows (record_mcpulse_truth_flags / record_reco_pulse_truth_flags; windows and codes of its globals.py):
+ step 1  MCPE -> MC pulse   an MC pulse of source PE is signal if an MCPE of its DOM lies in [t + PE_WIN[0], t + PE_WIN[1]), else
+                            noise; the other sources keep their flag.  (The input PEs are noise-free, so "noise" only flags PEs
+                            that the PMT jitter put more than 8 ns before the pulse: --pe-win -30 8 removes them.)
+ step 2  MC pulse -> reco   window [t + w0, t + w1) with w = ATWD_WIN if width < 6 ns else FADC_WIN: signal if it holds a signal
+                            MC pulse, else the flag of the closest MC pulse in the window, else unknown.
+Truth share of a matched reco pulse (at least one MC pulse in its window):
+    share = N_PE(lepton) / (N_PE(lepton) + N_PE(hadrons))   from the exact photo-electron counts of the MC pulses in the window;
+    windows that hold afterpulses only use the afterpulses' parents; NaN if the light is cosmic only or nothing matched.
+    lepton = the track for numu CC, the e / tau shower for nue / nutau CC; NC events have no lepton (share 0).
+Outputs
+  <out>/npz/<sample>_part_XXXX.npz   hits files, --parts per sample (<flavour>_lh for CC, nc_lh for NC):
+                                     hits [P, 5] (DOM x, y, z, t - t_first, charge; time-sorted per event), hit_dom, hit_frac [P, 3] =
+                                     [share, 1 - share, 0] (NaN row = noise: the pulse belongs to no object), hit_parent (0 matched,
+                                     2 noise), offsets, event truth.  Pulses: --pulses srt (SRTInIcePulses) or all (InIcePulses)
+  <out>/labels.npz                   every reco and MC pulse: labels, shares, PE counts
+  <out>/report.md                    matching statistics
 """
 import argparse, glob, os
 import numpy as np
@@ -25,7 +28,7 @@ PULSE_SOURCES = {"unknown": -1, "signal": 0, "noise": 1, "afterpulse": 2, "early
 PE_WIN, ATWD_WIN, FADC_WIN = (-8.0, 30.0), (-10.0, 10.0), (-20.0, 30.0)                  # meows globals.py, ns
 NAME = {v: k for k, v in PULSE_SOURCES.items()}
 DUMP_SRC = np.array([0, 2, 3, 4, 5, 6])                  # extract.py source index (pe, afterpulse, ...) -> meows code (pe -> step 1)
-DOMS_XYZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "doms_xyz.npy")
+DOMS_XYZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "doms_xyz.npy")      # maskformer/doms_xyz.npy: DOM positions [5160, 3]
 SCALE, OFF = 1e6, 1e5                                    # composite (event, DOM, time) sort key; float64 keeps ~0.01 ns
 
 
@@ -85,7 +88,7 @@ def shares(M, i0, i1):
 
 
 def write_hits(out_dir, R, share, E, keep, parts, min_pulses, pulses_name):
-    """pf_nodes.py hits files, one series per sample"""
+    """hits files for pf_nodes.py, one series per sample; returns the report lines"""
     doms = np.load(DOMS_XYZ).astype(np.float64); os.makedirs(out_dir, exist_ok=True)
     o = np.lexsort((R["t"], R["ev"])); o = o[keep[o]]
     ev, dom, t, q, sh = R["ev"][o], R["dom"][o].astype(np.int64), R["t"][o], R["q"][o], share[o]
@@ -105,11 +108,10 @@ def write_hits(out_dir, R, share, E, keep, parts, min_pulses, pulses_name):
             H, F, rows = np.concatenate(hits), np.concatenate(fr), np.array(rows); lit = np.isfinite(F[:, 0]); fz = np.nan_to_num(F); ofs = np.array(off, np.int64)
             out = {k: E["ev_" + k][rows] for k in EVK}
             evq = lambda w: np.add.reduceat(H[:, 4] * w, ofs[:-1]).astype(np.float64)
-            out.update(hits=H, hit_dom=np.concatenate(hd), hit_frac=F, hit_frac_mu=F[:, 2], hit_parent=np.where(lit, 0, 2).astype(np.int8),
-                       hit_parent3=np.where(lit, fz.argmax(1), 3).astype(np.int8), offsets=ofs, sample=sample, sources=np.array(["lepton", "hadrons", "coinc_muon"]),
-                       n_pulses=np.diff(ofs).astype(np.int32), n_doms=np.array([len(np.unique(x)) for x in hd], np.int32), E_vis_gev=E["ev_E_nu_gev"][rows],
-                       q_lep_mc=evq(fz[:, 0] * lit), q_had_mc=evq(fz[:, 1] * lit), q_mu_mc=np.zeros(len(rows)), E_mu_gev=np.full(len(rows), np.nan),
-                       E_mu0_gev=np.full(len(rows), np.nan), bin_ns=0.0, hits_source=f"reco_{pulses_name}")
+            out.update(hits=H, hit_dom=np.concatenate(hd), hit_frac=F, hit_parent=np.where(lit, 0, 2).astype(np.int8), offsets=ofs, sample=sample,
+                       sources=np.array(["lepton", "hadrons", "coinc_muon"]), n_pulses=np.diff(ofs).astype(np.int32),
+                       n_doms=np.array([len(np.unique(x)) for x in hd], np.int32), E_vis_gev=E["ev_E_nu_gev"][rows],
+                       q_lep_mc=evq(fz[:, 0] * lit), q_had_mc=evq(fz[:, 1] * lit), hits_source=f"reco_{pulses_name}")
             fn = os.path.join(out_dir, f"{sample}_part_{p:04d}.npz"); np.savez_compressed(fn, **out)
             ql = (H[:, 4] * lit).sum()
             lines.append(f"- {os.path.basename(fn)}: {len(chunk)} events, {len(H):,} pulses (median {np.median(np.diff(ofs)):.0f} / event), "

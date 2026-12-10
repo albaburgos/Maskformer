@@ -1,16 +1,16 @@
-"""L2 plan step 1 plot (2026-12-09): muon ('other' = cosmic-ray overlay) share of the light after the reco-truth matching.
-  per event  s = q_oth_mc / (q_lep_mc + q_had_mc + q_oth_mc)   (MC charge of the event's matched pulses)
-  per pulse  hit_frac[:, 2] of every SRT pulse with MC light (noise / unknown pulses = NaN rows, left out)
-Series: each --npz glob with its --label (e.g. LI Level2 vs LI stage 3), as fractions of that series' events / pulses.
--> <out>.png + <out>.md (counts per bin)
+"""Muon share of the light after the reco-truth matching ('other' light = the cosmic-ray overlay), for one or more sets of hits files.
 
-  python share_hist.py --npz "l2/npz/*_part_*.npz" --label "LI Level2" --npz "run1/npz_li_test/*_part_*.npz" --label "LI stage 3" --out l2/share_hist
+  python share_hist.py --npz "<study>/npz/*_part_*.npz" --label "LI Level2" [--npz ... --label ...] --out <study>/share_hist
+
+  per event   s = q_oth_mc / (q_lep_mc + q_had_mc + q_oth_mc)   (MC charge of the event's matched pulses)
+  per pulse   hit_frac[:, 2] of every pulse with MC light
+Each --npz glob is one series with its --label, drawn as fractions of its events / pulses.  -> <out>.png + <out>.md (shares by range)
 """
 import argparse, glob
 import numpy as np
 import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
 
-COLORS = ["#257de0", "#f47230"]                      # categorical slots 1, 2 (fixed order)
+COLORS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"]
 EDGES = np.linspace(0, 1, 21)
 
 
@@ -34,9 +34,8 @@ def main():
     for j, (title, key) in enumerate([("per event: muon share s of the MC charge", 1), ("per pulse: muon share of the pulse (pulses with MC light)", 2)]):
         for i, srs in enumerate(S):
             x = srs[key]; x = x[np.isfinite(x)]
-            # s = 0 and s = 1 exactly are the bulk -> their own bars at the edges, the open interval in 20 bins
             w = np.full(len(x), 1.0 / max(len(x), 1))
-            ax[j].hist(x, EDGES, weights=w, histtype="step", lw=2, color=COLORS[i], label=f"{srs[0]} ({len(x):,} {'events' if key == 1 else 'pulses'})")
+            ax[j].hist(x, EDGES, weights=w, histtype="step", lw=2, color=COLORS[i % len(COLORS)], label=f"{srs[0]} ({len(x):,} {'events' if key == 1 else 'pulses'})")
             lines += [f"## {srs[0]}, {'events' if key == 1 else 'pulses'}: n = {len(x):,}",
                       f"share = 0: {np.mean(x == 0):.1%}; 0 < share < 0.05: {np.mean((x > 0) & (x < 0.05)):.1%}; 0.05-0.5: {np.mean((x >= 0.05) & (x < 0.5)):.1%}; "
                       f"0.5-0.95: {np.mean((x >= 0.5) & (x < 0.95)):.1%}; >= 0.95: {np.mean(x >= 0.95):.1%}; = 1: {np.mean(x == 1):.1%}", ""]

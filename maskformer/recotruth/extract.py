@@ -1,48 +1,51 @@
-"""Reco-truth stage 1 (icetray): neutrino events of the NuGen / SnowStorm L2 sets with per-PE particle ids
-(I3MCPESeriesMapWithoutNoise + I3MCPESeriesMapParticleIDMap) -> PMTResponseSimulator -> flat per-pulse dumps for match.py.
-
-Per selected Q frame:
-  MCPEs        the noise-free PEs with their truth object from the MCPE ParticleIDMap: 0 lepton (the charged lepton of the
-               interaction and everything it makes = the track for numu CC), 1 hadrons (the hadronic cascade), 2 other (light of
-               coincident cosmic-ray showers, PolyplopiaPrimary).
-  MC pulses    PMTResponseSimulator (DOMLauncher, default PMT settings: jitter, SPE charge, pre / late / after-pulses, saturation)
-               with MergeHits=False, so every pulse has exactly one parent in its ParticleIDMap; then merged here with the
-               simulator's own rule (MCHitMerging::timeMergeHits: hits within 0.2 ns of a group's first hit, charge summed, time
-               charge-weighted, source = first hit's).  Each merged pulse keeps exact counts pe_* (photo-electron hits: PE, prepulse,
-               late pulse) and ap_* (afterpulses, by parent object).  Verified: identical pulse count to MergeHits=True.
-  reco pulses  --reco (InIcePulses) on the Q frame, digitizer flag (ATWD if width < 6 ns, meows parse_pulse_flags) and membership in
-               --srt (SRTInIcePulses) of the first InIceSplit P frame.
-  event truth  interacting neutrino, lepton / hadrons energy and direction, vertex, ... (as antikt_flavor_physics/flavor_to_npz_3ns.py)
-
-The noise PEs and the production MC pulses are not stored at L2: these MC pulses are a fresh PMT draw of the true signal PEs, so reco
-noise and production afterpulses have no MC counterpart (match.py labels them unknown).
-Selection: --flavours (numu,nue,nutau), --interactions (cc,nc), --emin <= E_nu < --emax, down-going, vertex region (--region
-deepcore_shell: r < 200 m around (50, -50), -550 < z < -100; or none).
+"""Reco-truth step 1 (icetray): Level2 neutrino events with per-PE particle ids -> PMT simulation -> flat per-pulse dumps for match.py.
 
   $ICETRAY_SHELL python extract.py --files files_numu.txt --first 0 --n 10 --flavours numu --interactions cc --out dump/part_000.npz
+
+Needs I3MCPESeriesMapWithoutNoise + I3MCPESeriesMapParticleIDMap in the Q frames (NuGen / SnowStorm sets).  Per selected Q frame:
+  MCPEs        the noise-free PEs with their truth object from the ParticleIDMap: 0 lepton (the charged lepton of the interaction
+               and everything it makes: the track for numu CC), 1 hadrons (the rest of the neutrino's tree), 2 other (anything
+               under a non-neutrino primary: coincident cosmic-ray showers)
+  MC pulses    PMTResponseSimulator (default PMT settings: jitter, SPE charge, pre / late / after-pulses, saturation) with
+               MergeHits=False, so that every pulse has exactly one parent; then merged here with the simulator's own rule
+               (timeMergeHits: hits within 0.2 ns of a group's first hit, charge summed, time charge-weighted, source of the
+               first hit; same pulse count as MergeHits=True).  A merged pulse keeps exact counts per object: pe_* (photo-electron
+               hits: PE, prepulse, late pulse) and ap_* (afterpulses)
+  reco pulses  --reco (InIcePulses) of the Q frame, digitizer flag (ATWD if width < 6 ns) and membership in --srt
+               (SRTInIcePulses) of the first InIceSplit P frame
+  event truth  interacting neutrino, energy and direction of the lepton and of the hadrons, vertex
+Level2 keeps neither the noise PEs nor the production MC pulses: the MC pulses here are a fresh PMT draw of the true signal PEs,
+so reco noise and production afterpulses have no MC counterpart (match.py labels them unknown).
+Selection: --flavours (numu,nue,nutau), --interactions (cc,nc), --emin <= E_nu < --emax, down-going unless --all-directions,
+vertex region (--region deepcore_shell: r < 200 m around (50, -50), -550 < z < -100 m; or none).
 """
 import argparse, os, time
 import numpy as np
-from icecube import icetray, dataio, dataclasses, simclasses, phys_services
+from icecube import icetray, dataio, dataclasses, simclasses, phys_services      # dataio: I3Reader
 from icecube.icetray import I3Tray
-icetray.load("DOMLauncher", False)
+icetray.load("DOMLauncher", False)                                              # PMTResponseSimulator
 
 LEPTON, HADRONS, OTHER = 0, 1, 2
 P = dataclasses.I3Particle
 LEPTON_TYPES = (P.EMinus, P.EPlus, P.MuMinus, P.MuPlus, P.TauMinus, P.TauPlus)
-FLAVOUR = {12: "nue", 14: "numu", 16: "nutau"}; CLASS = {"nue_lh": 0, "numu_lh": 1, "nutau_lh": 2, "nc_lh": 3}
+FLAVOUR = {12: "nue", 14: "numu", 16: "nutau"}
+S = simclasses.I3MCPulse.I3MCPulseSource
 SRC_NAMES = ["pe", "afterpulse", "early_afterpulse", "prepulse", "elastic_latepulse", "inelastic_latepulse"]
+SRC = {int(S.PE): 0, int(S.AFTER_PULSE): 1, int(S.EARLY_AFTER_PULSE): 2, int(S.PRE_PULSE): 3, int(S.ELASTIC_LATE_PULSE): 4, int(S.INELASTIC_LATE_PULSE): 5}
 GCD = "/cvmfs/icecube.opensciencegrid.org/data/GCD/GeoCalibDetectorStatus_2020.Run134142.Pass2_V0.i3.gz"
+PE_KEYS = ["ev", "dom", "t", "npe", "obj"]
+MC_KEYS = ["ev", "dom", "t", "q", "src", "pe_lep", "pe_had", "pe_oth", "ap_lep", "ap_had", "ap_oth"]
 
 
 def pid_key(pid): return (int(pid.majorID), int(pid.minorID))
 def dom_id(om): return 60 * (om.string - 1) + om.om - 1
 def in_ice(om): return om.om <= 60 and om.string <= 86
+def direction(p): return np.array([p.dir.x, p.dir.y, p.dir.z])
 
 
-def source_class(tree):
-    """particle id -> LEPTON (charged-lepton daughter of a neutrino primary's interaction + descendants), HADRONS (rest of that tree),
-    OTHER (anything under a non-neutrino primary: coincident cosmic-ray showers)"""
+def source_class(tree, bkg=None):
+    """particle id -> LEPTON (charged-lepton daughter of a neutrino primary's interaction + descendants), HADRONS (rest of that
+    tree), OTHER (anything under a non-neutrino primary, and every particle of the background tree bkg)"""
     cls = {}; prim = {pid_key(p.id): p for p in tree.get_primaries()}
     for p in tree:
         chain = [p]
@@ -51,11 +54,13 @@ def source_class(tree):
         if top is None or not top.is_neutrino: cls[pid_key(p.id)] = OTHER
         elif len(chain) >= 2 and chain[-2].type in LEPTON_TYPES: cls[pid_key(p.id)] = LEPTON
         else: cls[pid_key(p.id)] = HADRONS
+    if bkg is not None:
+        for p in bkg: cls.setdefault(pid_key(p.id), OTHER)
     return cls
 
 
 def interacting_neutrino(tree):
-    """most energetic neutrino under a neutrino primary that has a non-neutrino daughter (the NuGen interaction)"""
+    """most energetic neutrino under a neutrino primary that has a non-neutrino daughter"""
     best = None
     for p in tree:
         if not p.is_neutrino or not any(not x.is_neutrino for x in tree.get_daughters(p)): continue
@@ -65,7 +70,26 @@ def interacting_neutrino(tree):
     return best
 
 
-def time_merge(t, q, window=0.2):
+def final_state(tree, nu):
+    """vertex, charged lepton (None for NC), hadrons and the most energetic of them (None without hadrons) of the interaction of nu"""
+    d = tree.get_daughters(nu); v = d[0].pos if d else nu.pos
+    leps = [x for x in d if x.type in LEPTON_TYPES]; hads = [x for x in d if x.type not in LEPTON_TYPES and not x.is_neutrino]
+    return v, leps[0] if leps else None, hads, max(hads, key=lambda x: x.energy) if hads else None
+
+
+def truth_objects(idm, om, n, cls, default):
+    """object of each of the n entries of a DOM from its particle-id map (entries without an id, or with an id that is not in
+    cls: default), and the number of entries whose id is not in cls"""
+    ob = np.full(n, default, np.int8); unknown = 0
+    if idm is not None and om in idm:
+        for pid, idx in idm[om].items():
+            c = cls.get(pid_key(pid))
+            if c is None: unknown += len(idx); c = default
+            ob[np.fromiter(idx, int)] = c
+    return ob, unknown
+
+
+def time_merge(t, window=0.2):
     """MCHitMerging::timeMergeHits on time-sorted hits: group index per hit, number of groups"""
     n = len(t); g = np.empty(n, np.int64); i = k = 0
     while i < n:
@@ -73,6 +97,26 @@ def time_merge(t, q, window=0.2):
         while j < n and t[j] - t[i] <= window: j += 1
         g[i:j] = k; k += 1; i = j
     return g, k
+
+
+def add_pes(pe, e, om, ser, ob):
+    """append the MCPEs of one DOM (truth object ob per entry) of Q frame e to the lists pe"""
+    n = len(ser)
+    pe["ev"].append(np.full(n, e)); pe["dom"].append(np.full(n, dom_id(om))); pe["t"].append(np.array([p.time for p in ser]))
+    pe["npe"].append(np.array([p.npe for p in ser], np.int32)); pe["obj"].append(ob)
+
+
+def add_mc_pulses(mc, e, om, ps, ob, window):
+    """merge the unmerged MC pulses of one DOM (truth object ob per pulse) and append them to the lists mc"""
+    t = np.array([p.time for p in ps]); q = np.array([p.charge for p in ps]); src = np.array([SRC.get(int(p.source), -1) for p in ps])
+    o = np.argsort(t, kind="stable"); t, q, src, ob = t[o], q[o], src[o], ob[o]
+    g, k = time_merge(t, window); first = np.r_[0, np.flatnonzero(np.diff(g)) + 1]
+    qg = np.bincount(g, q, k); tg = np.where(qg > 0, np.bincount(g, q * t, k) / np.where(qg > 0, qg, 1), t[first])
+    is_ap = (src == 1) | (src == 2)
+    mc["ev"].append(np.full(k, e)); mc["dom"].append(np.full(k, dom_id(om))); mc["t"].append(tg); mc["q"].append(qg); mc["src"].append(src[first])
+    for nm, c in (("lep", LEPTON), ("had", HADRONS), ("oth", OTHER)):
+        mc["pe_" + nm].append(np.bincount(g, (~is_ap & (ob == c)).astype(float), k).astype(np.int32))
+        mc["ap_" + nm].append(np.bincount(g, (is_ap & (ob == c)).astype(float), k).astype(np.int32))
 
 
 def main():
@@ -87,12 +131,9 @@ def main():
     a = ap.parse_args(); os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     files = [l.strip() for l in open(a.files) if l.strip()][a.first:a.first + a.n]
     want_flav = set(a.flavours.split(",")); want_it = {{"cc": 1, "nc": 2}[s] for s in a.interactions.split(",")}
-    S = simclasses.I3MCPulse.I3MCPulseSource
-    SRC = {int(S.PE): 0, int(S.AFTER_PULSE): 1, int(S.EARLY_AFTER_PULSE): 2, int(S.PRE_PULSE): 3, int(S.ELASTIC_LATE_PULSE): 4, int(S.INELASTIC_LATE_PULSE): 5}
-    pe = {k: [] for k in ["ev", "dom", "t", "npe", "obj"]}
-    mc = {k: [] for k in ["ev", "dom", "t", "q", "src", "pe_lep", "pe_had", "pe_oth", "ap_lep", "ap_had", "ap_oth"]}
+    pe = {k: [] for k in PE_KEYS}; mc = {k: [] for k in MC_KEYS}
     rc = {k: [] for k in ["ev", "dom", "t", "q", "width", "atwd", "srt"]}
-    EV = ["sample", "truth_class", "interaction", "primary_pdg", "E_nu_gev", "E_lep_gev", "lep_dir", "lep_type", "E_had_gev", "had_dir",
+    EV = ["sample", "interaction", "primary_pdg", "E_nu_gev", "E_lep_gev", "lep_dir", "lep_type", "E_had_gev", "had_dir",
           "vertex", "nu_dir", "zenith_deg", "run", "event_id", "nu_time"]
     ev = {k: [] for k in EV}; st = dict(t0=time.time(), srt_done=True)
 
@@ -104,13 +145,11 @@ def main():
         tree = fr["I3MCTree"]; nu = interacting_neutrino(tree)
         if nu is None or FLAVOUR.get(abs(int(nu.pdg_encoding))) not in want_flav: return False
         if not a.all_directions and nu.dir.z >= 0: return False
-        d = tree.get_daughters(nu); v = d[0].pos if d else nu.pos
+        v, lep, hads, had = final_state(tree, nu)
         if a.region == "deepcore_shell" and not (np.hypot(v.x - 50, v.y + 50) < 200 and -550 < v.z < -100): return False
-        leps = [x for x in d if x.type in LEPTON_TYPES]; hads = [x for x in d if x.type not in LEPTON_TYPES and not x.is_neutrino]
-        lep = leps[0] if leps else None; had = max(hads, key=lambda x: x.energy) if hads else None
-        u = lambda p: np.array([p.dir.x, p.dir.y, p.dir.z]); h = fr["I3EventHeader"]; pdg = int(nu.pdg_encoding)
+        u = direction; h = fr["I3EventHeader"]; pdg = int(nu.pdg_encoding)
         sample = "nc_lh" if it == 2 else f"{FLAVOUR[abs(pdg)]}_lh"
-        for k, v_ in zip(EV, [sample, CLASS[sample], it, pdg, float(E), float(lep.energy) if lep else np.nan, u(lep) if lep else u(nu),
+        for k, v_ in zip(EV, [sample, it, pdg, float(E), float(lep.energy) if lep else np.nan, u(lep) if lep else u(nu),
                               int(lep.pdg_encoding) if lep else 0, float(sum(x.energy for x in hads)) if hads else np.nan, u(had) if had else u(nu),
                               np.array([v.x, v.y, v.z]), u(nu), float(np.degrees(w["PrimaryNeutrinoZenith"])), int(h.run_id), int(h.event_id), float(nu.time)]):
             ev[k].append(v_)
@@ -119,29 +158,13 @@ def main():
 
     def dump(fr):
         e = len(ev["run"]) - 1; cls = source_class(fr["I3MCTree"])
-        pes, pidm = fr["I3MCPESeriesMap"], fr["I3MCPESeriesMapParticleIDMap"]
-        for om, ser in pes.items():
+        pidm, idm = fr["I3MCPESeriesMapParticleIDMap"], fr["I3MCPulseSeriesMapUnmergedParticleIDMap"]
+        for om, ser in fr["I3MCPESeriesMap"].items():
             if not in_ice(om) or len(ser) == 0: continue
-            n = len(ser); ob = np.full(n, HADRONS, np.int8)
-            if om in pidm:
-                for pid, idx in pidm[om].items(): ob[np.fromiter(idx, int)] = cls.get(pid_key(pid), HADRONS)
-            pe["ev"].append(np.full(n, e)); pe["dom"].append(np.full(n, dom_id(om))); pe["t"].append(np.array([p.time for p in ser]))
-            pe["npe"].append(np.array([p.npe for p in ser], np.int32)); pe["obj"].append(ob)
-        pm, idm = fr["I3MCPulseSeriesMapUnmerged"], fr["I3MCPulseSeriesMapUnmergedParticleIDMap"]
-        for om, ps in pm.items():
+            add_pes(pe, e, om, ser, truth_objects(pidm, om, len(ser), cls, HADRONS)[0])
+        for om, ps in fr["I3MCPulseSeriesMapUnmerged"].items():
             if not in_ice(om) or len(ps) == 0: continue
-            n = len(ps); ob = np.full(n, HADRONS, np.int8)
-            if om in idm:
-                for pid, idx in idm[om].items(): ob[np.fromiter(idx, int)] = cls.get(pid_key(pid), HADRONS)
-            t = np.array([p.time for p in ps]); q = np.array([p.charge for p in ps]); src = np.array([SRC.get(int(p.source), -1) for p in ps])
-            o = np.argsort(t, kind="stable"); t, q, src, ob = t[o], q[o], src[o], ob[o]
-            g, k = time_merge(t, q, a.merge_window); first = np.r_[0, np.flatnonzero(np.diff(g)) + 1]
-            qg = np.bincount(g, q, k); tg = np.where(qg > 0, np.bincount(g, q * t, k) / np.where(qg > 0, qg, 1), t[first])
-            is_ap = (src == 1) | (src == 2)
-            mc["ev"].append(np.full(k, e)); mc["dom"].append(np.full(k, dom_id(om))); mc["t"].append(tg); mc["q"].append(qg); mc["src"].append(src[first])
-            for nm, c in (("lep", LEPTON), ("had", HADRONS), ("oth", OTHER)):
-                mc["pe_" + nm].append(np.bincount(g, (~is_ap & (ob == c)).astype(float), k).astype(np.int32))
-                mc["ap_" + nm].append(np.bincount(g, (is_ap & (ob == c)).astype(float), k).astype(np.int32))
+            add_mc_pulses(mc, e, om, ps, truth_objects(idm, om, len(ps), cls, HADRONS)[0], a.merge_window)
         rp = dataclasses.I3RecoPulseSeriesMap.from_frame(fr, a.reco)
         for om, ps in rp.items():
             if not in_ice(om) or len(ps) == 0: continue

@@ -1,12 +1,12 @@
-"""nuvsmu scoring of MaskFormer runs on WhaT LI stage-3 events (2026-12-09 plan): coincident-muon event tagging + muon light share.
+"""Coincident-muon tagging and muon light share of a neutrino / muon MaskFormer run.
 
-Inputs per run: <run>/seg_multiplicity.csv of antikt/maskformer/seg_vs_truth.py (n_pred_muon, q_in_mu_seg = predicted muon share of
-the reco charge, true_mu_share = true muon share of the charge of the pulses with MC light) and the hits files (--npz-dir) for the
-event truth: s = q_oth_mc / q_mc (muon share of the MC charge), stream, holdout flag (orig_event or event % 5 == 0).
-  coincident = s >= --coinc-min (0.05; also reported for s > 0 and s >= 0.2), single = s == 0, tagged = a live muon object.
-Per run -> <run>/nuvsmu.md + nuvsmu.png; with --compare FILE a table of all runs on the common events (holdout by default).
+  python report_nuvsmu.py --run <run dir> --npz-dir <hits files> [--label name] [--coinc-min 0.05]
 
-  python report_nuvsmu.py --run <run> --npz-dir <npz> [--run ... --npz-dir ...] [--label name ...] [--compare out.md] [--all-events]
+Inputs: seg_multiplicity.csv of the run (seg_vs_truth.py: n_pred_muon, q_in_mu_seg = predicted muon share of the reco charge,
+true_mu_share = true muon share of the charge of the pulses with MC light) and the hits files for the event truth:
+s = q_oth_mc / q_mc (muon share of the MC charge), the stream and the event keys.
+  coincident = s >= --coinc-min (also reported for s > 0 and s >= 0.2), single = s == 0, tagged = a muon segment is predicted
+-> <run>/nuvsmu.md, nuvsmu.png and nuvsmu_events.csv (one row per event with run, event_id, sub_event_id)
 """
 import argparse, os
 import numpy as np, pandas as pd
@@ -24,17 +24,15 @@ def md(df, floatfmt=".3f"):
 
 
 def load(run, npz_dir):
-    M = pd.read_csv(os.path.join(run, "seg_multiplicity.csv"), dtype={"part": str}); cache = {}
-    s, stream, hold = np.empty(len(M)), np.empty(len(M), object), np.empty(len(M), bool); keys = {k: np.zeros(len(M), np.int64) for k in ("run", "event_id", "sub_event_id")}
+    M = pd.read_csv(os.path.join(run, "seg_multiplicity.csv"), dtype={"part": str})
+    s, stream = np.empty(len(M)), np.empty(len(M), object); keys = {k: np.zeros(len(M), np.int64) for k in ("run", "event_id", "sub_event_id")}
     for (smp, p), g in M.groupby(["sample", "part"]):
         d = np.load(os.path.join(npz_dir, f"{smp}_part_{p}.npz"), allow_pickle=False); e = g.event.to_numpy()
         t = d["q_lep_mc"] + d["q_had_mc"] + d["q_oth_mc"]; sh = np.where(t > 0, d["q_oth_mc"] / np.where(t > 0, t, 1), 0.0)
         s[g.index] = sh[e]; stream[g.index] = d["stream"][e]
         for k in keys: keys[k][g.index] = d[k][e]
-        hold[g.index] = (d["orig_event"][e] % 5 == 0) if "orig_event" in d.files else (e % 5 == 0)
-    mu = "n_pred_muon" if "n_pred_muon" in M else "n_pred_mu"
-    M["s"], M["stream"], M["holdout"], M["tagged"] = s, stream, hold, M[mu] > 0
-    for k, v in keys.items(): M[k] = v                                        # Alex's event keys (I3EventHeader) -> join with the v7 m1 parquet
+    M["s"], M["stream"], M["tagged"] = s, stream, M.n_pred_muon > 0
+    for k, v in keys.items(): M[k] = v                                        # I3EventHeader keys: the join with the m1 parquet
     return M
 
 
@@ -60,14 +58,13 @@ def headline(M, cmin):
 
 def report(run, M, cmin, label):
     L = [f"# nuvsmu: {label}", "", f"run `{run}`; coincident = muon ('other') share of the MC charge s >= {cmin}; single = s == 0; "
-         "tagged = a live muon object.  Purity at the natural stage-3 rate of the scored events.", ""]
-    for name, sel in (("all scored events", np.ones(len(M), bool)), ("holdout (event % 5 == 0)", M.holdout.to_numpy())):
-        h = headline(M[sel], cmin)
-        L += [f"## {name}: {h['events']:,} events, {h['coincident']:,} coincident ({pct(h['coinc_rate'])})", "",
-              "| efficiency | eff. s >= 0.2 | false tag (single) | tagged | purity | share MAE (tagged coinc) | share bias | |err| < 0.1 |",
-              "|---|---|---|---|---|---|---|---|",
-              f"| {pct(h['efficiency'])} | {pct(h['eff_s20'])} | {pct(h['false_tag'])} | {h['tagged']:,} | {pct(h['purity'])} | "
-              f"{h['share_mae']:.3f} | {h['share_bias']:+.3f} | {pct(h['within_01'])} |", ""]
+         "tagged = a live muon object.  Purity at the coincidence rate of the scored events.", ""]
+    h = headline(M, cmin)
+    L += [f"## all scored events: {h['events']:,} events, {h['coincident']:,} coincident ({pct(h['coinc_rate'])})", "",
+          "| efficiency | eff. s >= 0.2 | false tag (single) | tagged | purity | share MAE (tagged coinc) | share bias | |err| < 0.1 |",
+          "|---|---|---|---|---|---|---|---|",
+          f"| {pct(h['efficiency'])} | {pct(h['eff_s20'])} | {pct(h['false_tag'])} | {h['tagged']:,} | {pct(h['purity'])} | "
+          f"{h['share_mae']:.3f} | {h['share_bias']:+.3f} | {pct(h['within_01'])} |", ""]
     for lo in (1e-9, 0.2):
         c = M[M.s >= lo]; L.append(f"- coincident defined as s {'> 0' if lo < 1e-6 else '>= 0.2'}: {len(c):,} events, efficiency {pct(c.tagged.mean())}, "
                                    f"purity {pct((M[M.tagged].s >= lo).mean())}")
@@ -81,7 +78,7 @@ def report(run, M, cmin, label):
           f"- false tags (single events tagged): {len(ft):,}, predicted muon share median {ft.q_in_mu_seg.median():.3f}" if len(ft) else "- no false tags",
           "- pulse / DOM overlap and per-source purity: see seg_report.txt, dom_report.txt"]
     open(os.path.join(run, "nuvsmu.md"), "w").write("\n".join(L) + "\n")
-    cols = ["stream", "run", "event_id", "sub_event_id", "sample", "part", "event", "holdout", "E_vis_gev", "s", "true_mu_share", "tagged", "q_in_mu_seg", "n_live"]
+    cols = ["stream", "run", "event_id", "sub_event_id", "sample", "part", "event", "E_vis_gev", "s", "true_mu_share", "tagged", "q_in_mu_seg", "n_live"]
     M[[c for c in cols if c in M]].rename(columns={"s": "true_mu_share_mc", "true_mu_share": "true_mu_share_reco", "q_in_mu_seg": "pred_mu_share_reco"}) \
         .to_csv(os.path.join(run, "nuvsmu_events.csv"), index=False, float_format="%.4f")
     fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
@@ -99,25 +96,10 @@ def report(run, M, cmin, label):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run", action="append", required=True); ap.add_argument("--npz-dir", action="append", required=True)
-    ap.add_argument("--label", action="append"); ap.add_argument("--coinc-min", type=float, default=0.05)
-    ap.add_argument("--compare"); ap.add_argument("--all-events", action="store_true", help="compare on all common events, not only the holdout")
+    ap.add_argument("--run", required=True); ap.add_argument("--npz-dir", required=True)
+    ap.add_argument("--label"); ap.add_argument("--coinc-min", type=float, default=0.05)
     a = ap.parse_args()
-    if len(a.npz_dir) == 1: a.npz_dir *= len(a.run)
-    labels = a.label or [os.path.basename(r.rstrip("/")) for r in a.run]
-    Ms = []
-    for r, nd, lb in zip(a.run, a.npz_dir, labels):
-        M = load(r, nd); report(r, M, a.coinc_min, lb); Ms.append(M)
-    if a.compare:
-        rows = []
-        for lb, M in zip(labels, Ms):
-            sel = M if a.all_events else M[M.holdout]
-            rows.append(dict(model=lb, **{k: (pct(v) if k in ("coinc_rate", "efficiency", "eff_s20", "false_tag", "purity", "within_01") else
-                                              f"{v:.3f}" if isinstance(v, float) else v) for k, v in headline(sel, a.coinc_min).items()}))
-        T = pd.DataFrame(rows)
-        open(a.compare, "w").write(f"# nuvsmu comparison ({'all events' if a.all_events else 'holdout events, event % 5 == 0'}; coincident s >= {a.coinc_min})\n\n"
-                                   + md(T) + "\n")
-        print(T.to_string(index=False))
+    report(a.run, load(a.run, a.npz_dir), a.coinc_min, a.label or os.path.basename(a.run.rstrip("/")))
 
 
 if __name__ == "__main__":

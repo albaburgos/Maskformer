@@ -1,34 +1,35 @@
-"""Per-DOM truth against reconstruction of the light shares (final choice 2026-11-30: 2 objects = the neutrino interaction and the
-coincident muon, soft truth).  Reads seg_pulses.npz of a run (seg_vs_truth.py): for every test pulse the true light fractions
-(hit_frac of siren_to_npz.py) and the fractions the MaskFormer predicts.  Pulses are summed per DOM by charge:
-   true share of the coincident muon on the DOM  t = sum_pulses q x true_mu / sum q          (matched pulses; noise pulses excluded)
-   reconstructed share                            p = sum_pulses q x pred_mu / sum q
+"""Per-DOM truth against reconstruction of the light shares in a neutrino / muon run.
+
+  python dom_report.py --run <nodes>/run_scratch [--no-plots]
+
+Reads seg_pulses.npz of the run (seg_vs_truth.py): the true and the predicted light fractions of every test pulse.  The pulses are
+summed per DOM by charge (pulses without MC light excluded); the coincident muon is the last source of the run:
+   true share of the muon on the DOM   t = sum_pulses q x true_mu / sum q
+   reconstructed share                 p = sum_pulses q x pred_mu / sum q
 and 1 - t, 1 - p are the neutrino shares.  Written next to the run:
   dom_report.txt   overlap / absolute error per DOM, calibration both ways (mean reconstructed share in bins of the true share and the
-                   reverse), DOM classes pure-neutrino / mixed / pure-muon (truth vs reco), tables in DOM charge, pulses per DOM and
-                   the DOM's distance to the muon track
-  dom_shares.csv   one row per DOM: part, event, dom, string, om, x, y, z, Q, n_pulses, q_noise, true_mu, reco_mu, true_nu, reco_nu
+                   reverse), DOM classes pure-neutrino / mixed / pure-muon (truth vs reco), tables in DOM charge and pulses per DOM
+  dom_shares.csv   one row per DOM: part, event, dom, string, om, x, y, z, Q, n_pulses, q_noise, true_mu, reco_mu, reco_none, true_nu, reco_nu
   dom_shares.png   2D histogram true vs reconstructed muon share (charge-weighted), calibration curves, residual distribution
   dom_delta.png    per-DOM delta = reconstructed - true muon share: distribution (by DOM count and by charge), and its median with the
                    16-84 % band against the true share and against the DOM charge
-  python maskformer/dom_report.py --run mf_nodes_R0_siren_soft/run_ft
 """
 import argparse, os
 import numpy as np, pandas as pd
 
-HERE = os.path.dirname(os.path.abspath(__file__)); BASE = os.path.dirname(HERE)
+HERE = os.path.dirname(os.path.abspath(__file__))
 EDGES = np.array([0, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 1.0001]); BLUE, ORANGE, AQUA, GREY = "#257de0", "#f47230", "#00b894", "#9c9c9c"
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run", required=True); ap.add_argument("--npz-dir", default=os.path.join(BASE, "npz_siren")); ap.add_argument("--no-plots", action="store_true")
+    ap.add_argument("--run", required=True); ap.add_argument("--no-plots", action="store_true")
     a = ap.parse_args()
     z = np.load(os.path.join(a.run, "seg_pulses.npz"), allow_pickle=False); names = [str(s) for s in z["sources"]]; K = len(names)
-    mu = K - 1                                                                        # the coincident muon is the last source (2 or 3 classes)
+    mu = K - 1                                                                        # the coincident muon is the last source
     off = z["offsets"]; N = len(off) - 1; T = z["truth_frac"].astype(float); P = z["pred_frac"].astype(float); q = z["q"].astype(float); dom = z["dom"].astype(int)
     phys = np.isfinite(T[:, 0]); Tz = np.nan_to_num(T)
-    doms_xyz = np.load(os.path.join(BASE, "common", "doms_xyz.npy"))
+    doms_xyz = np.load(os.path.join(HERE, "doms_xyz.npy"))
     rows = []
     for i in range(N):
         sl = slice(off[i], off[i + 1]); d = dom[sl]; ok = phys[sl]; qq = q[sl]
@@ -41,17 +42,6 @@ def main():
                                       x=doms_xyz[ud[keep], 0], y=doms_xyz[ud[keep], 1], z=doms_xyz[ud[keep], 2], Q=Q[keep], n_pulses=npul[keep], q_noise=Qn[keep],
                                       true_mu=tm[keep], reco_mu=pm[keep], reco_none=pnone[keep])))
     D = pd.concat(rows, ignore_index=True); D["true_nu"] = 1 - D.true_mu; D["reco_nu"] = 1 - D.reco_mu - D.reco_none
-    # distance of the DOM to the coincident muon track (truth of the hits file)
-    hits = {}; dist = np.full(len(D), np.nan)
-    for (p, e), g in D.groupby(["part", "event"]):
-        if p not in hits:
-            f = os.path.join(a.npz_dir, f"coinc_siren_part_{p}.npz")                   # SIREN only; WhaT files have no point on the muon track
-            hits[p] = np.load(f, allow_pickle=False) if os.path.exists(f) else None
-        h = hits[p]
-        if h is None or "mu_x0" not in h.files: continue                              # distance stays NaN (2026-12-09)
-        u = h["mu_dir"][e]; x0 = h["mu_x0"][e]; r = g[["x", "y", "z"]].to_numpy() - x0
-        dist[g.index] = np.linalg.norm(r - np.outer(r @ u, u), axis=1)
-    D["d_track_m"] = dist
     D.to_csv(os.path.join(a.run, "dom_shares.csv"), index=False, float_format="%.4f")
     W = D.Q.to_numpy(); t = D.true_mu.to_numpy(); p = D.reco_mu.to_numpy(); res = p - t
     wm = lambda v, w=W: float(np.sum(w * v) / w.sum())
@@ -84,7 +74,6 @@ def main():
                                  f"{pct(wm((np.abs(res[m]) < 0.2).astype(float), w))} | {pct(wm(((p[m] > 0.5) == (t[m] > 0.5)).astype(float), w))} | {wm(t[m], w):.2f}")
         out.append("")
     binned("Q", [0, 1, 2, 5, 10, 30, 100, 1e6], "DOM charge / PE"); binned("n_pulses", [0, 1.5, 2.5, 4.5, 8.5, 1e6], "matched pulses on the DOM (1, 2, 3-4, 5-8, >8)")
-    binned("d_track_m", [0, 20, 40, 70, 100, 150, 1e4], "distance of the DOM to the coincident muon track / m")
     txt = "\n".join(out) + "\n"; open(os.path.join(a.run, "dom_report.txt"), "w").write(txt); print(txt)
     if a.no_plots: return
     import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt

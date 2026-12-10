@@ -1,7 +1,10 @@
 """Plots of the reco-truth pipeline.
-  python plots.py pe     --dumps "<study>/dump/part_*.npz" --out <study>/pe_per_pulse.png    PE per MC pulse (pulses and charge)
-  python plots.py share  --labels <study>/labels.npz      --out <study>/share_hist.png      lepton share of the matched reco pulses + share_src
-  python plots.py curves <run dir> [<run dir> ...]         --out <study>/train_curves.png    train / val loss and val content right (log.txt)
+
+  python plots.py pe     --dumps "<study>/dump/part_*.npz" --out <study>/pe_per_pulse.png   PE per MC pulse (pulses and charge)
+  python plots.py share  --labels <study>/labels.npz --out <study>/share_hist.png           lepton share of the matched reco pulses,
+                                                                                            and where the share comes from
+  python plots.py curves <run dir> [<run dir> ...] --out <study>/train_curves.png           train / validation loss and validation
+                                                                                            content right per epoch (log.txt)
 """
 import argparse, glob, os, re
 import numpy as np, matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
